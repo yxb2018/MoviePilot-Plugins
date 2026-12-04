@@ -105,6 +105,7 @@ v1.x 的做法是「本插件只打标，判定与摘标交给 H&R 助手」，�
 | hr_deadline_days | 14 | 多少天内必须达标，超期标记已过期 |
 | hr_cleanup_days | 7 | 已满足 / 已删除记录保留天数，≤0 不清理 |
 | hr_notify | always | 通知模式：always 全推 / on_error 只推异常 / none 关闭 |
+| hr_notify_channels | 空 | 通知渠道多选（自动读取 MP 已启用的渠道），空 = 系统默认路由 |
 | hr_site_overrides | 空 | 站点级参数覆盖，JSON，见上文 |
 
 > 默认值取自 H&R 助手 `hr_duration=144 / additional_seed_time=24 / hr_ratio=99 /
@@ -197,4 +198,8 @@ MP 的插件页面是 Vuetify JSON 渲染（`PageRender.vue`），没有弹窗�
 4. **`get_torrents()` 返回 `(list, error)` 二元组**，别当成单个列表用。
 5. 通知走 `post_message` 时，若渠道异常会重试十几秒甚至更久，**不要放在 HTTP 请求线程里**，
    否则反代（Lucky/Nginx）会 504，看起来像接口挂了。
+6. **通知渠道的值是小写**：`ServiceConfigHelper.get_notification_configs()` 返回的 `type`
+   是 `telegram` / `wechat` 这样的小写，而 `NotificationChannel.Telegram` 枚举成员名是大写。
+   硬编码一张大写键的映射表会静默查不到、回落系统默认路由（表面看像「渠道选择没生效」）。
+   按枚举成员名和值做大小写不敏感匹配才稳。
 
