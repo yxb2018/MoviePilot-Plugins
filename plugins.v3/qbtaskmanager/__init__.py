@@ -80,21 +80,6 @@ _HR_COLOR = {
 # 通知模式
 _NOTIFY_MODES = ("always", "on_error", "none")
 
-# 通知渠道映射（参考 DownloadsCleaner）：配置存渠道类型名，发送时转 NotificationChannel
-_CHANNEL_MAP = {
-    "Wechat": NotificationChannel.Wechat,
-    "Feishu": NotificationChannel.Feishu,
-    "WechatClawBot": NotificationChannel.WechatClawBot,
-    "Telegram": NotificationChannel.Telegram,
-    "Slack": NotificationChannel.Slack,
-    "Discord": NotificationChannel.Discord,
-    "DingTalk": NotificationChannel.DingTalk,
-    "SynologyChat": NotificationChannel.SynologyChat,
-    "VoceChat": NotificationChannel.VoceChat,
-    "Web": NotificationChannel.Web,
-    "WebPush": NotificationChannel.WebPush,
-    "QQ": NotificationChannel.QQ,
-}
 _NOTIFY_LABEL = {
     "always": "全部通知",
     "on_error": "仅异常通知",
@@ -227,7 +212,7 @@ class QbTaskManager(_PluginBase):
                    "并内置 H&R 管理：按 tracker 识别 H&R 站点自动打标，跟踪做种时长与分享率，"
                    "满足后摘标、超期告警、删除告警与记录自动清理。")
     plugin_icon = "qbittorrent.png"
-    plugin_version = "2.0.4"
+    plugin_version = "2.0.5"
     plugin_author = "yxb2018"
     author_url = "https://github.com/yxb2018"
     plugin_config_prefix = "qbtaskmanager_"
@@ -735,6 +720,24 @@ class QbTaskManager(_PluginBase):
         )
         return result
 
+    @staticmethod
+    def _channel_of(name: str) -> Optional["NotificationChannel"]:
+        """按配置值解析通知渠道，大小写不敏感。
+
+        ServiceConfigHelper 返回的 type 是小写（如 telegram），而枚举成员名是大写
+        （NotificationChannel.Telegram），硬编码映射表会静默查不到、回落默认路由。
+        """
+        target = str(name or "").strip().lower()
+        if not target:
+            return None
+        for attr in dir(NotificationChannel):
+            if attr.startswith("_"):
+                continue
+            value = getattr(NotificationChannel, attr)
+            if attr.lower() == target or str(value).lower() == target:
+                return value
+        return None
+
     def _notify(self, title: str, text: str, warn: bool = False) -> None:
         """发送插件通知，结构对齐 DownloadsCleaner._notify。
 
@@ -746,9 +749,9 @@ class QbTaskManager(_PluginBase):
             return
         if self._hr_notify == "on_error" and not warn:
             return
-        channels = [c for c in (_CHANNEL_MAP.get(ch) for ch in self._hr_notify_channels) if c]
+        channels = [c for c in (self._channel_of(ch) for ch in self._hr_notify_channels) if c]
         # channels 为空 -> [None]，表示按宿主默认渠道发送
-        targets = list(channels) if channels else [None]
+        targets = list(dict.fromkeys(channels)) if channels else [None]
 
         def _send():
             for target in targets:
