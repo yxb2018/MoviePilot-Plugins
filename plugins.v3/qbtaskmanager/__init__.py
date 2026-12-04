@@ -197,7 +197,7 @@ class QbTaskManager(_PluginBase):
                    "并内置 H&R 管理：按 tracker 识别 H&R 站点自动打标，跟踪做种时长与分享率，"
                    "满足后摘标、超期告警、删除告警与记录自动清理。")
     plugin_icon = "qbittorrent.png"
-    plugin_version = "2.0.1"
+    plugin_version = "2.0.2"
     plugin_author = "yxb2018"
     author_url = "https://github.com/yxb2018"
     plugin_config_prefix = "qbtaskmanager_"
@@ -684,9 +684,13 @@ class QbTaskManager(_PluginBase):
             result["total"] = len(tasks)
             result["stats"] = self._hr_stats(tasks)
 
-        # 6) 通知（放在锁外，渠道异常不影响状态写入）
-        self._notify_hr_result(added_tasks, removed_tasks, compliant_tasks,
-                               overdue_tasks, seeding_tasks, deleted_tasks)
+        # 6) 通知放到后台线程：渠道异常/重试不阻塞页面请求（否则手动检查会超时）
+        threading.Thread(
+            target=self._notify_hr_result,
+            args=(added_tasks, removed_tasks, compliant_tasks,
+                  overdue_tasks, seeding_tasks, deleted_tasks),
+            daemon=True,
+        ).start()
 
         logger.info(
             f"QB任务管理：H&R 检查完成，共 {result['total']} 条记录，"
