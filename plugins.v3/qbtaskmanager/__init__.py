@@ -1,21 +1,27 @@
 """
-QB任务管理：在 MoviePilot 内管理 qBittorrent 任务，并按 tracker 自动识别 H&R 站点打标签。
+QB任务管理：在 MoviePilot 内管理 qBittorrent 任务，并内置 H&R 管理（承接 H&R 助手的职责）。
 
 设计要点：
 1. 页面走 Vuetify JSON，交互通过 get_api() 注册的接口 + PageRender 的 events 触发，点完自动刷新；
 2. 任务数据直接取 qB 原始字段（tracker / ratio / seeding_time / uploaded 等），
    不复用宿主 DownloaderTorrent 投影，避免字段缺失；
-3. H&R 标签不依赖下载事件里的 TorrentInfo.site（RSS 直下时该字段为空），
-   改为定时扫描 qB 全量任务，按 tracker 域名反查站点，命中配置站点即追加标签。
+3. H&R 判定不依赖下载事件里的 TorrentInfo.site（RSS 直下时该字段为空），
+   改为按 tracker 域名反查站点；
+4. H&R 管理状态（进行中/已满足/需要做种/已过期）由本插件自己维护，不再依赖 H&R 助手：
+   打标与摘标、期限判定、删除告警、记录清理、通知都在本插件内闭环，
+   因此不存在「本插件打标 / 助手摘标」互相拉扯的问题。
 """
 
 import json
 import threading
+import time
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from apscheduler.triggers.cron import CronTrigger
 
+from app.schemas.types import MessageType
 from app.sdk.logging import logger
 from app.sdk.network import SitesHelper
 from app.sdk.plugin import _PluginBase
@@ -49,6 +55,78 @@ _TRACKER_ALIAS = {
     "rainbowisland.co": "ptchdbits.co",
 }
 
+# H&R 任务状态（对齐 H&R 助手的语义，去掉本插件用不到的封禁/警告类）
+_HR_PENDING = "pending"
+_HR_IN_PROGRESS = "in_progress"
+_HR_COMPLIANT = "compliant"
+_HR_NEEDS_SEEDING = "needs_seeding"
+_HR_OVERDUE = "overdue"
+
+_HR_LABEL = {
+    _HR_PENDING: "待确认",
+    _HR_IN_PROGRESS: "进行中",
+    _HR_COMPLIANT: "已满足",
+    _HR_NEEDS_SEEDING: "需要做种",
+    _HR_OVERDUE: "已过期",
+}
+_HR_COLOR = {
+    _HR_PENDING: "secondary",
+    _HR_IN_PROGRESS: "info",
+    _HR_COMPLIANT: "success",
+    _HR_NEEDS_SEEDING: "warning",
+    _HR_OVERDUE: "error",
+}
+
+# 通知模式
+_NOTIFY_MODES = ("always", "on_error", "none")
+_NOTIFY_LABEL = {
+    "always": "全部通知",
+    "on_error": "仅异常通知",
+    "none": "不通知",
+}
+
+
+
+def _to_float(value: Any, default: float = 0.0) -> float:
+    """安全转 float，空值/非法值回退默认。"""
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_overrides(value: Any) -> Dict[str, Dict[str, Any]]:
+    """解析站点覆盖配置（JSON 文本或 dict）。
+
+    形如 {"彩虹岛": {"hr_duration": 168, "additional_seed_time": 24}}，
+    解析失败按空处理并记日志，不影响主流程。
+    """
+    if not value:
+        return {}
+    data = value
+    if isinstance(value, str):
+        try:
+            data = json.loads(value)
+        except Exception as err:
+            logger.warning(f"QB任务管理：站点覆盖配置不是合法 JSON，已忽略 {err}")
+            return {}
+    if not isinstance(data, dict):
+        return {}
+    result: Dict[str, Dict[str, Any]] = {}
+    for site, conf in data.items():
+        if isinstance(conf, dict):
+            result[str(site).strip()] = conf
+    return result
+
+
+def _fmt_ts(ts: Any) -> str:
+    """时间戳转 年-月-日 时:分。"""
+    try:
+        return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError, OSError):
+        return "-"
 
 
 def _fmt_size(num: Any) -> str:
@@ -115,9 +193,11 @@ class QbTaskManager(_PluginBase):
     """qB 任务管理与 H&R 站点标签。"""
 
     plugin_name = "QB任务管理"
-    plugin_desc = "在 MoviePilot 内管理 qBittorrent 任务，并按 tracker 自动识别 H&R 站点添加标签。"
+    plugin_desc = ("在 MoviePilot 内管理 qBittorrent 任务（统计/筛选/启停/限速/删除），"
+                   "并内置 H&R 管理：按 tracker 识别 H&R 站点自动打标，跟踪做种时长与分享率，"
+                   "满足后摘标、超期告警、删除告警与记录自动清理。")
     plugin_icon = "qbittorrent.png"
-    plugin_version = "1.1.0"
+    plugin_version = "2.0.0"
     plugin_author = "yxb2018"
     author_url = "https://github.com/yxb2018"
     plugin_config_prefix = "qbtaskmanager_"
@@ -127,19 +207,25 @@ class QbTaskManager(_PluginBase):
     _enabled: bool = False
     _downloader: str = ""
     _page_size: int = 20
+    _allow_delete: bool = False
+
+    # H&R 管理
     _hr_enabled: bool = True
     _hr_tag: str = "H&R"
     _hr_sites: List[str] = []
-    _hr_cron: str = "*/10 * * * *"
-    _allow_delete: bool = False
+    _hr_cron: str = "*/5 * * * *"
+    _hr_duration: float = 144.0
+    _hr_additional: float = 24.0
+    _hr_ratio: float = 99.0
+    _hr_deadline_days: float = 14.0
+    _hr_cleanup_days: float = 7.0
+    _hr_notify: str = "always"
+    _hr_site_overrides: Dict[str, Dict[str, Any]] = {}
 
+    # 页面视图：tasks（任务列表）/ hr（H&R 管理）
     _filter: str = "all"
     _page: int = 0
-
-    # 已处理过的种子 hash（hash -> 站点名）。只打一次标签，避免与 H&R 助手互相拉扯：
-    # H&R 助手在种子满足要求后会摘掉标签，若本插件每轮都按站点重新打回去，
-    # 就会形成「打标 → 判定已满足 → 摘标 → 再打标」的死循环，并且每轮重复推送通知。
-    _tagged: Dict[str, str] = {}
+    _view: str = "tasks"
 
     # 插件为单实例运行，类级锁即可满足串行化需求
     _lock = threading.Lock()
@@ -155,51 +241,79 @@ class QbTaskManager(_PluginBase):
             self._page_size = max(5, min(int(config.get("page_size") or 20), 200))
         except (TypeError, ValueError):
             self._page_size = 20
+        self._allow_delete = bool(config.get("allow_delete"))
+
         self._hr_enabled = bool(config.get("hr_enabled", True))
         self._hr_tag = str(config.get("hr_tag") or "H&R").strip() or "H&R"
         sites = config.get("hr_sites") or []
         if isinstance(sites, str):
             sites = [item.strip() for item in sites.split(",") if item.strip()]
         self._hr_sites = [str(item).strip() for item in sites if str(item).strip()]
-        self._hr_cron = str(config.get("hr_cron") or "*/10 * * * *").strip() or "*/10 * * * *"
-        self._allow_delete = bool(config.get("allow_delete"))
+        self._hr_cron = str(config.get("hr_cron") or "*/5 * * * *").strip() or "*/5 * * * *"
+        self._hr_duration = _to_float(config.get("hr_duration"), 144.0)
+        self._hr_additional = _to_float(config.get("hr_additional"), 24.0)
+        self._hr_ratio = _to_float(config.get("hr_ratio"), 99.0)
+        self._hr_deadline_days = _to_float(config.get("hr_deadline_days"), 14.0)
+        self._hr_cleanup_days = _to_float(config.get("hr_cleanup_days"), 7.0)
+        notify = str(config.get("hr_notify") or "always").strip()
+        self._hr_notify = notify if notify in _NOTIFY_MODES else "always"
+        self._hr_site_overrides = _parse_overrides(config.get("hr_site_overrides"))
+
         self._filter = "all"
         self._page = 0
-        self._tagged = self._load_tagged()
+        self._view = "tasks"
 
-    # ------------------------------------------------------------------ 打标记忆
+    # ------------------------------------------------------------------ H&R 记录存取
 
-    def _state_file(self):
-        """打标记忆文件路径（放在插件数据目录，重装不丢）。"""
+    def _data_file(self, name: str):
+        """插件数据文件路径（重装不丢）。"""
         try:
-            return self.get_data_path() / "hr_tagged.json"
+            return self.get_data_path() / name
         except Exception:
             return None
 
-    def _load_tagged(self) -> Dict[str, str]:
-        """读取已打标 hash 记录，读取失败按空处理。"""
-        path = self._state_file()
+    def _load_tasks(self) -> Dict[str, Dict[str, Any]]:
+        """读取 H&R 任务记录，读取失败按空处理。"""
+        path = self._data_file("hr_tasks.json")
         if not path or not path.exists():
             return {}
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                return {str(k): str(v) for k, v in data.items()}
+                return {
+                    str(key): value
+                    for key, value in data.items()
+                    if isinstance(value, dict)
+                }
         except Exception as err:
-            logger.warning(f"QB任务管理：读取打标记录失败 {err}")
+            logger.warning(f"QB任务管理：读取 H&R 记录失败 {err}")
         return {}
 
-    def _save_tagged(self) -> None:
-        """写回已打标 hash 记录，失败只记日志不影响主流程。"""
-        path = self._state_file()
+    def _save_tasks(self, tasks: Dict[str, Dict[str, Any]]) -> None:
+        """写回 H&R 任务记录。"""
+        path = self._data_file("hr_tasks.json")
         if not path:
             return
         try:
             path.write_text(
-                json.dumps(self._tagged, ensure_ascii=False), encoding="utf-8"
+                json.dumps(tasks, ensure_ascii=False, indent=1), encoding="utf-8"
             )
         except Exception as err:
-            logger.warning(f"QB任务管理：写入打标记录失败 {err}")
+            logger.warning(f"QB任务管理：写入 H&R 记录失败 {err}")
+
+    def _site_conf(self, site: str) -> Dict[str, Any]:
+        """站点生效的 H&R 参数：全局默认 + 站点覆盖。"""
+        conf = {
+            "hr_duration": self._hr_duration,
+            "additional_seed_time": self._hr_additional,
+            "hr_ratio": self._hr_ratio,
+            "hr_deadline_days": self._hr_deadline_days,
+        }
+        override = self._hr_site_overrides.get(site) or {}
+        for key in ("hr_duration", "additional_seed_time", "hr_ratio", "hr_deadline_days"):
+            if key in override:
+                conf[key] = _to_float(override.get(key), conf[key])
+        return conf
 
     def get_state(self) -> bool:
         return self._enabled
@@ -213,20 +327,20 @@ class QbTaskManager(_PluginBase):
         return []
 
     def get_service(self) -> List[Dict[str, Any]]:
-        """注册 H&R 扫描定时任务。"""
-        if not self._enabled or not self._hr_enabled or not self._hr_sites:
+        """注册 H&R 检查定时任务（打标 + 状态判定 + 清理都在这一轮完成）。"""
+        if not self._enabled or not self._hr_enabled:
             return []
         try:
             trigger = CronTrigger.from_crontab(self._hr_cron)
         except Exception:
-            logger.warning(f"QB任务管理：cron 表达式无效 {self._hr_cron}，回退为每 10 分钟")
-            trigger = CronTrigger.from_crontab("*/10 * * * *")
+            logger.warning(f"QB任务管理：cron 表达式无效 {self._hr_cron}，回退为每 5 分钟")
+            trigger = CronTrigger.from_crontab("*/5 * * * *")
         return [
             {
-                "id": "QbTaskManager.HrScan",
-                "name": "QB任务管理 H&R 标签扫描",
+                "id": "QbTaskManager.HrCheck",
+                "name": "QB任务管理 H&R 检查",
                 "trigger": trigger,
-                "func": self.hr_scan,
+                "func": self.hr_check,
                 "kwargs": {},
             }
         ]
@@ -309,94 +423,305 @@ class QbTaskManager(_PluginBase):
                 pass
         return hosts
 
+    @staticmethod
+    def _match_alias(host: str) -> Optional[str]:
+        """把 tracker 子域名（如 tracker.rainbowisland.co）归一到已知别名域名。"""
+        for key, value in _TRACKER_ALIAS.items():
+            if host == key or host.endswith("." + key):
+                return value
+        return None
+
     def _resolve_site(self, torrent: Any, site_map: Dict[str, str]) -> Optional[str]:
         """按 tracker 域名反查站点名。"""
+        # 长域名优先，避免 abc.com 抢在 sub.abc.com 前面命中
+        domains = sorted(site_map.keys(), key=len, reverse=True)
         for host in self._tracker_hosts(torrent):
-            alias = _TRACKER_ALIAS.get(host)
+            alias = self._match_alias(host)
             if alias and alias in site_map:
                 return site_map[alias]
             if host in site_map:
                 return site_map[host]
-            for domain, name in site_map.items():
-                if host.endswith("." + domain):
-                    return name
+            for domain in domains:
+                if host == domain or host.endswith("." + domain):
+                    return site_map[domain]
         return None
 
-    # ------------------------------------------------------------------ H&R 扫描
+    # ------------------------------------------------------------------ H&R 管理
 
     def hr_scan(self) -> Dict[str, Any]:
-        """扫描 qB 全量任务，给命中站点追加 H&R 标签。"""
-        if not self._hr_enabled or not self._hr_sites:
-            return {"success": False, "message": "未启用 H&R 或未配置站点"}
+        """兼容旧接口名（页面上「H&R扫描」按钮），等同于一次完整检查。"""
+        return self.hr_check()
+
+    def _new_task(self, torrent_hash: str, torrent: Any, site: str, now: float) -> Dict[str, Any]:
+        """新建一条 H&R 任务记录，参数按当前站点配置快照。"""
+        conf = self._site_conf(site)
+        return {
+            "hash": torrent_hash,
+            "site": site,
+            "title": str(torrent.get("name") or ""),
+            "added_time": now,
+            "hr_status": _HR_IN_PROGRESS,
+            "hr_duration": conf["hr_duration"],
+            "additional_seed_time": conf["additional_seed_time"],
+            "hr_ratio": conf["hr_ratio"],
+            "hr_deadline_days": conf["hr_deadline_days"],
+            "ratio": _to_float(torrent.get("ratio")),
+            "seeding_time": _to_float(torrent.get("seeding_time")),
+            "uploaded": _to_float(torrent.get("uploaded")),
+            "downloaded": _to_float(torrent.get("downloaded")),
+            "deleted": False,
+            "deleted_time": None,
+            "met_time": None,
+        }
+
+    @staticmethod
+    def _refresh_metrics(task: Dict[str, Any], torrent: Any) -> None:
+        """把 qB 最新数值刷进任务记录。"""
+        name = str(torrent.get("name") or "")
+        if name:
+            task["title"] = name
+        task["ratio"] = _to_float(torrent.get("ratio"))
+        task["seeding_time"] = _to_float(torrent.get("seeding_time"))
+        task["uploaded"] = _to_float(torrent.get("uploaded"))
+        task["downloaded"] = _to_float(torrent.get("downloaded"))
+
+    @staticmethod
+    def _deadline_of(task: Dict[str, Any]) -> float:
+        """H&R 截止时间戳。"""
+        return _to_float(task.get("added_time")) + _to_float(task.get("hr_deadline_days"), 14.0) * 86400
+
+    def _need_hours(self, task: Dict[str, Any]) -> float:
+        """所需做种时长（小时）= H&R时间 + 附加做种时间。"""
+        return _to_float(task.get("hr_duration")) + _to_float(task.get("additional_seed_time"))
+
+    def _meets(self, task: Dict[str, Any]) -> bool:
+        """做种时长达标或分享率达标，两者满足其一即视为完成 H&R。"""
+        if _to_float(task.get("seeding_time")) > self._need_hours(task) * 3600:
+            return True
+        return _to_float(task.get("ratio")) > _to_float(task.get("hr_ratio"))
+
+    def _cleanup(self, tasks: Dict[str, Dict[str, Any]], now: float) -> int:
+        """清理满足条件或已删除且超出保留天数的记录。"""
+        if self._hr_cleanup_days <= 0:
+            return 0
+        threshold = self._hr_cleanup_days * 86400
+        removed = 0
+        for key, task in list(tasks.items()):
+            status = task.get("hr_status")
+            met_time = task.get("met_time")
+            deleted_time = task.get("deleted_time")
+            drop = False
+            if status == _HR_COMPLIANT:
+                drop = bool(met_time) and (now - _to_float(met_time)) > threshold
+                if not met_time:
+                    drop = True
+            elif task.get("deleted"):
+                drop = (not deleted_time) or (now - _to_float(deleted_time)) > threshold
+            if drop:
+                tasks.pop(key, None)
+                removed += 1
+        return removed
+
+    @staticmethod
+    def _hr_stats(tasks: Dict[str, Dict[str, Any]]) -> Dict[str, int]:
+        """H&R 记录统计。"""
+        stats = {
+            "total": 0, "in_progress": 0, "compliant": 0,
+            "needs_seeding": 0, "overdue": 0, "deleted": 0,
+        }
+        for task in tasks.values():
+            stats["total"] += 1
+            status = task.get("hr_status")
+            if status in stats:
+                stats[status] += 1
+            if task.get("deleted"):
+                stats["deleted"] += 1
+        return stats
+
+    def hr_check(self) -> Dict[str, Any]:
+        """H&R 主流程：纳入/打标 → 刷新数值 → 判定状态 → 摘标 → 清理 → 通知。"""
+        if not self._hr_enabled:
+            return {"success": False, "message": "未启用 H&R 管理"}
         client = self._client()
         if not client:
             return {"success": False, "message": "下载器不可用"}
-
-        site_map = self._site_map()
-        if not site_map:
-            return {"success": False, "message": "站点列表为空"}
-
         torrents, error = client.get_torrents()
         if error:
             return {"success": False, "message": "读取任务失败"}
 
-        added = 0
-        matched = 0
-        skipped = 0
-        by_site: Dict[str, Dict[str, int]] = {}
-        dirty = False
+        site_map = self._site_map()
+        now = time.time()
+        result: Dict[str, Any] = {
+            "success": True, "added": 0, "removed": 0, "tagged": 0, "untagged": 0,
+            "compliant": 0, "overdue": 0, "needs_seeding": 0, "deleted": 0,
+            "cleaned": 0, "total": 0,
+        }
+
         with self._lock:
-            live_hashes = set()
+            tasks = self._load_tasks()
+            live: Dict[str, Any] = {}
             for torrent in torrents:
                 torrent_hash = str(torrent.get("hash") or "")
                 if torrent_hash:
-                    live_hashes.add(torrent_hash)
-                site = self._resolve_site(torrent, site_map)
-                if not site or site not in self._hr_sites:
-                    continue
-                matched += 1
-                bucket = by_site.setdefault(site, {"matched": 0, "added": 0, "skipped": 0})
-                bucket["matched"] += 1
-                tags = [item.strip() for item in str(torrent.get("tags") or "").split(",") if item.strip()]
-                if self._hr_tag in tags:
-                    # 已带标签：记入记忆，避免 H&R 助手摘标后又被本插件打回去
-                    if torrent_hash and torrent_hash not in self._tagged:
-                        self._tagged[torrent_hash] = site
-                        dirty = True
-                    continue
-                if not torrent_hash:
-                    continue
-                if torrent_hash in self._tagged:
-                    # 处理过且标签已被摘掉（通常是 H&R 已满足），不再重复打
-                    skipped += 1
-                    bucket["skipped"] += 1
-                    continue
-                if client.set_torrents_tag(ids=torrent_hash, tags=[self._hr_tag]):
-                    added += 1
-                    bucket["added"] += 1
-                    self._tagged[torrent_hash] = site
-                    dirty = True
-                    logger.info(f"QB任务管理：{site} 任务已添加 {self._hr_tag} 标签 - {torrent.get('name')}")
+                    live[torrent_hash] = torrent
 
-            # 清理 qB 中已不存在的 hash，避免记录无限增长
-            stale = [key for key in self._tagged if key not in live_hashes]
-            for key in stale:
-                self._tagged.pop(key, None)
-                dirty = True
-            if dirty:
-                self._save_tagged()
+            added_tasks: List[Dict[str, Any]] = []
+            removed_tasks: List[Dict[str, Any]] = []
+            compliant_tasks: List[Dict[str, Any]] = []
+            overdue_tasks: List[Dict[str, Any]] = []
+            seeding_tasks: List[Dict[str, Any]] = []
+            deleted_tasks: List[Dict[str, Any]] = []
+
+            # 1) 纳入管理与补打标签
+            for torrent_hash, torrent in live.items():
+                task = tasks.get(torrent_hash)
+                site = self._resolve_site(torrent, site_map) or ""
+                tags = [
+                    item.strip()
+                    for item in str(torrent.get("tags") or "").split(",")
+                    if item.strip()
+                ]
+                has_tag = self._hr_tag in tags
+                is_hr_site = bool(site and site in self._hr_sites)
+
+                if task is None:
+                    if not (is_hr_site or has_tag):
+                        continue
+                    task = self._new_task(torrent_hash, torrent, site, now)
+                    tasks[torrent_hash] = task
+                    added_tasks.append(task)
+                    result["added"] += 1
+                elif site and site != task.get("site"):
+                    task["site"] = site
+                    is_hr_site = site in self._hr_sites
+
+                # 已满足的不再打标，避免「打标-摘标」来回
+                if task.get("hr_status") == _HR_COMPLIANT:
+                    task["deleted"] = False
+                    task["deleted_time"] = None
+                    self._refresh_metrics(task, torrent)
+                    continue
+
+                # 既不是 H&R 站点、也没有标签 -> 移出管理
+                if not is_hr_site and not has_tag:
+                    tasks.pop(torrent_hash, None)
+                    removed_tasks.append(task)
+                    result["removed"] += 1
+                    continue
+
+                task["deleted"] = False
+                task["deleted_time"] = None
+                self._refresh_metrics(task, torrent)
+
+                # 已经达标的种子没必要打标（否则下一轮立刻又被摘掉）
+                if self._meets(task):
+                    continue
+
+                if not has_tag:
+                    if client.set_torrents_tag(ids=torrent_hash, tags=[self._hr_tag]):
+                        result["tagged"] += 1
+                        logger.info(
+                            f"QB任务管理：{task.get('site') or '未知站点'} 任务已添加 "
+                            f"{self._hr_tag} 标签 - {task.get('title')}"
+                        )
+
+            # 2) 下载器里已经没有的种子 -> 标记已删除
+            for torrent_hash, task in list(tasks.items()):
+                if torrent_hash in live or task.get("deleted"):
+                    continue
+                task["deleted"] = True
+                task["deleted_time"] = now
+                result["deleted"] += 1
+                deleted_tasks.append(task)
+
+            # 3) 状态判定
+            for torrent_hash, task in tasks.items():
+                if task.get("hr_status") != _HR_IN_PROGRESS:
+                    continue
+                if self._meets(task):
+                    task["hr_status"] = _HR_COMPLIANT
+                    task["met_time"] = now
+                    result["compliant"] += 1
+                    compliant_tasks.append(task)
+                    if client.delete_torrents_tag(ids=torrent_hash, tag=self._hr_tag):
+                        result["untagged"] += 1
+                elif now > self._deadline_of(task):
+                    task["hr_status"] = _HR_OVERDUE
+                    result["overdue"] += 1
+                    overdue_tasks.append(task)
+                elif task.get("deleted"):
+                    task["hr_status"] = _HR_NEEDS_SEEDING
+                    result["needs_seeding"] += 1
+                    seeding_tasks.append(task)
+
+            # 4) 清理历史记录
+            result["cleaned"] = self._cleanup(tasks, now)
+
+            # 5) 落盘
+            self._save_tasks(tasks)
+            result["total"] = len(tasks)
+            result["stats"] = self._hr_stats(tasks)
+
+        # 6) 通知（放在锁外，渠道异常不影响状态写入）
+        self._notify_hr_result(added_tasks, removed_tasks, compliant_tasks,
+                               overdue_tasks, seeding_tasks, deleted_tasks)
 
         logger.info(
-            f"QB任务管理：H&R 扫描完成，命中 {matched} 个任务，新增标签 {added} 个，"
-            f"已处理过跳过 {skipped} 个"
+            f"QB任务管理：H&R 检查完成，共 {result['total']} 条记录，"
+            f"新增 {result['added']}，打标 {result['tagged']}，"
+            f"已满足 {result['compliant']}，已过期 {result['overdue']}，"
+            f"需要做种 {result['needs_seeding']}，已删除 {result['deleted']}"
         )
-        return {
-            "success": True,
-            "matched": matched,
-            "added": added,
-            "skipped": skipped,
-            "by_site": by_site,
-        }
+        return result
+
+    def _notify_hr_result(
+            self,
+            added: List[Dict[str, Any]],
+            removed: List[Dict[str, Any]],
+            compliant: List[Dict[str, Any]],
+            overdue: List[Dict[str, Any]],
+            seeding: List[Dict[str, Any]],
+            deleted: List[Dict[str, Any]],
+    ) -> None:
+        """按汇总方式推送 H&R 变化，避免逐条刷屏。"""
+        if self._hr_notify == "none":
+            return
+
+        def lines(items: List[Dict[str, Any]], limit: int = 10) -> str:
+            shown = []
+            for task in items[:limit]:
+                shown.append(f"· [{task.get('site') or '未知'}] {task.get('title') or task.get('hash')}")
+            if len(items) > limit:
+                shown.append(f"· 其余 {len(items) - limit} 个略")
+            return "\n".join(shown)
+
+        def send(title: str, text: str, warn: bool = False) -> None:
+            if self._hr_notify == "on_error" and not warn:
+                return
+            try:
+                self.post_message(
+                    mtype=MessageType.Plugin,
+                    title=f"【{self.plugin_name}】{title}",
+                    text=text,
+                )
+            except Exception as err:
+                logger.warning(f"QB任务管理：H&R 通知发送失败 {err}")
+
+        if added:
+            send("H&R任务加入", f"新纳入 {len(added)} 个种子\n{lines(added)}")
+        if removed:
+            send("H&R任务移除", f"移出 {len(removed)} 个种子（站点不在 H&R 列表且无标签）\n{lines(removed)}")
+        if compliant:
+            send("H&R任务已完成", f"{len(compliant)} 个种子已满足做种要求，标签已摘除\n{lines(compliant)}")
+        if overdue:
+            send("H&R任务已过期", f"{len(overdue)} 个种子超过期限仍未满足要求\n{lines(overdue)}", warn=True)
+        if seeding:
+            send("H&R任务需要做种", f"{len(seeding)} 个种子已从下载器删除但未满足要求\n{lines(seeding)}", warn=True)
+        if deleted:
+            warn_tasks = [t for t in deleted if t.get("hr_status") != _HR_COMPLIANT]
+            if warn_tasks:
+                send("H&R种子已删除", f"{len(deleted)} 个种子已从下载器删除，其中 {len(warn_tasks)} 个未满足要求\n"
+                     f"{lines(warn_tasks)}", warn=True)
 
     # ------------------------------------------------------------------ 配置页
 
@@ -493,15 +818,15 @@ class QbTaskManager(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 3},
                                 "content": [{
                                     "component": "VSwitch",
-                                    "props": {"model": "hr_enabled", "label": "启用 H&R 自动标签"},
+                                    "props": {"model": "hr_enabled", "label": "启用 H&R 管理"},
                                 }],
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 5},
                                 "content": [{
                                     "component": "VSelect",
                                     "props": {
@@ -511,7 +836,7 @@ class QbTaskManager(_PluginBase):
                                         "multiple": True,
                                         "chips": True,
                                         "closable-chips": True,
-                                        "hint": "命中这些站点的任务会自动追加 H&R 标签",
+                                        "hint": "这些站点的种子全部纳入 H&R 管理（等价于原助手的「全站H&R」）",
                                         "persistent-hint": True,
                                     },
                                 }],
@@ -523,8 +848,128 @@ class QbTaskManager(_PluginBase):
                                     "component": "VCronField",
                                     "props": {
                                         "model": "hr_cron",
-                                        "label": "扫描周期",
-                                        "placeholder": "*/10 * * * *",
+                                        "label": "检查周期",
+                                        "placeholder": "*/5 * * * *",
+                                    },
+                                }],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "hr_tag",
+                                        "label": "H&R 标签名",
+                                        "placeholder": "H&R",
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 6, "md": 2},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "hr_duration",
+                                        "label": "H&R 时长(小时)",
+                                        "type": "number",
+                                        "placeholder": "144",
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 6, "md": 2},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "hr_additional",
+                                        "label": "附加做种(小时)",
+                                        "type": "number",
+                                        "placeholder": "24",
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 6, "md": 2},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "hr_ratio",
+                                        "label": "要求分享率",
+                                        "type": "number",
+                                        "placeholder": "99",
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 6, "md": 3},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "hr_deadline_days",
+                                        "label": "期限(天)",
+                                        "type": "number",
+                                        "placeholder": "14",
+                                    },
+                                }],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 6, "md": 3},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "hr_cleanup_days",
+                                        "label": "记录保留(天)",
+                                        "type": "number",
+                                        "placeholder": "7",
+                                        "hint": "已满足/已删除的记录超过该天数后清理，0 表示不清理",
+                                        "persistent-hint": True,
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 6, "md": 3},
+                                "content": [{
+                                    "component": "VSelect",
+                                    "props": {
+                                        "model": "hr_notify",
+                                        "label": "通知",
+                                        "items": [
+                                            {"title": "全部通知", "value": "always"},
+                                            {"title": "仅异常通知", "value": "on_error"},
+                                            {"title": "不通知", "value": "none"},
+                                        ],
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [{
+                                    "component": "VTextarea",
+                                    "props": {
+                                        "model": "hr_site_overrides",
+                                        "label": "站点覆盖配置（可选，JSON）",
+                                        "rows": 2,
+                                        "placeholder": "{\"彩虹岛\": {\"hr_duration\": 168, \"additional_seed_time\": 0}}",
+                                        "hint": "按站点覆盖 H&R 时长 / 附加做种 / 分享率 / 期限，留空用上面的全局值",
+                                        "persistent-hint": True,
                                     },
                                 }],
                             },
@@ -536,7 +981,8 @@ class QbTaskManager(_PluginBase):
                             "type": "info",
                             "variant": "tonal",
                             "class": "mt-2",
-                            "text": "扫描会读取 qB 全量任务，按 tracker 域名反查站点；命中后仅追加标签，不会暂停或删除任务。",
+                            "text": "检查周期内会：按 tracker 反查站点 → 命中站点打 H&R 标签并纳入管理 → "
+                                    "做种时长或分享率达标后摘标标记「已满足」→ 超期标记「已过期」→ 种子被删标记「需要做种」并告警。",
                         },
                     },
                 ],
@@ -549,7 +995,14 @@ class QbTaskManager(_PluginBase):
             "hr_enabled": True,
             "hr_tag": "H&R",
             "hr_sites": [],
-            "hr_cron": "*/10 * * * *",
+            "hr_cron": "*/5 * * * *",
+            "hr_duration": 144,
+            "hr_additional": 24,
+            "hr_ratio": 99,
+            "hr_deadline_days": 14,
+            "hr_cleanup_days": 7,
+            "hr_notify": "always",
+            "hr_site_overrides": "",
         }
 
     # ------------------------------------------------------------------ API
@@ -564,8 +1017,10 @@ class QbTaskManager(_PluginBase):
             {"path": "/tasks/start", "endpoint": self.api_start_all, "methods": ["POST"], "auth": "bear", "summary": "全部启动"},
             {"path": "/tasks/stop", "endpoint": self.api_stop_all, "methods": ["POST"], "auth": "bear", "summary": "全部暂停"},
             {"path": "/speed/{limit}", "endpoint": self.api_speed, "methods": ["POST"], "auth": "bear", "summary": "全局限速"},
-            {"path": "/hr/scan", "endpoint": self.api_hr_scan, "methods": ["POST"], "auth": "bear", "summary": "扫描 H&R 标签"},
+            {"path": "/hr/scan", "endpoint": self.api_hr_scan, "methods": ["POST"], "auth": "bear", "summary": "执行一次 H&R 检查"},
+            {"path": "/hr/check", "endpoint": self.api_hr_scan, "methods": ["POST"], "auth": "bear", "summary": "执行一次 H&R 检查"},
             {"path": "/diag", "endpoint": self.api_diag, "methods": ["GET"], "auth": "bear", "summary": "站点识别诊断"},
+            {"path": "/view/mode/{mode}", "endpoint": self.api_mode, "methods": ["POST"], "auth": "bear", "summary": "切换视图"},
             {"path": "/view/filter/{status}", "endpoint": self.api_filter, "methods": ["POST"], "auth": "bear", "summary": "切换筛选"},
             {"path": "/view/page/{page}", "endpoint": self.api_page, "methods": ["POST"], "auth": "bear", "summary": "切换分页"},
             {"path": "/ping", "endpoint": self.api_ping, "methods": ["GET"], "auth": "bear", "summary": "刷新页面"},
@@ -696,6 +1151,12 @@ class QbTaskManager(_PluginBase):
         self._page = 0
         return {"success": True}
 
+    def api_mode(self, mode: str) -> dict:
+        """切换视图：tasks 任务列表 / hr H&R 管理。"""
+        self._view = mode if mode in ("tasks", "hr") else "tasks"
+        self._page = 0
+        return {"success": True}
+
     def api_page(self, page: int) -> dict:
         self._page = max(0, int(page))
         return {"success": True}
@@ -717,14 +1178,263 @@ class QbTaskManager(_PluginBase):
         rows = sorted(rows, key=lambda item: item.get("added_on") or 0, reverse=True)
         return all_rows, rows, None
 
+    def _mode_bar(self) -> dict:
+        """任务列表 / H&R 管理 视图切换。"""
+        def mode_btn(text: str, mode: str, color: str):
+            return {
+                "component": "VBtn",
+                "props": {
+                    "size": "small",
+                    "color": color,
+                    "variant": "flat" if self._view == mode else "tonal",
+                    "class": "mr-2",
+                },
+                "text": text,
+                "events": {"click": {"api": f"plugin/QbTaskManager/view/mode/{mode}", "method": "POST"}},
+            }
+
+        return {
+            "component": "VRow",
+            "props": {"class": "align-center mb-2"},
+            "content": [
+                {
+                    "component": "VCol",
+                    "props": {"cols": 12, "md": 6},
+                    "content": [
+                        mode_btn("任务列表", "tasks", "primary"),
+                        mode_btn("H&R 管理", "hr", "deep-purple"),
+                    ],
+                },
+                {
+                    "component": "VCol",
+                    "props": {"cols": 12, "md": 6, "class": "text-md-end"},
+                    "content": [{
+                        "component": "VBtn",
+                        "props": {"size": "small", "color": "secondary", "variant": "tonal", "class": "mr-2"},
+                        "text": "刷新",
+                        "events": {"click": {"api": "plugin/QbTaskManager/ping", "method": "GET"}},
+                    }],
+                },
+            ],
+        }
+
+    def _hr_page(self) -> List[dict]:
+        """H&R 管理视图。"""
+        tasks = self._load_tasks()
+        stats = self._hr_stats(tasks)
+        now = time.time()
+
+        stat_cards = []
+        for label, key, color in (
+            ("总记录", "total", "primary"),
+            ("进行中", "in_progress", "info"),
+            ("已满足", "compliant", "success"),
+            ("需要做种", "needs_seeding", "warning"),
+            ("已过期", "overdue", "error"),
+        ):
+            stat_cards.append({
+                "component": "VCol",
+                "props": {"cols": 6, "md": 2},
+                "content": [{
+                    "component": "VCard",
+                    "props": {"variant": "tonal", "color": color},
+                    "content": [{
+                        "component": "VCardText",
+                        "props": {"class": "text-center py-2"},
+                        "content": [
+                            {"component": "div", "props": {"class": "text-h6"}, "text": str(stats.get(key, 0))},
+                            {"component": "div", "props": {"class": "text-caption"}, "text": label},
+                        ],
+                    }],
+                }],
+            })
+
+        order = {_HR_IN_PROGRESS: 0, _HR_NEEDS_SEEDING: 1, _HR_OVERDUE: 2, _HR_PENDING: 3, _HR_COMPLIANT: 4}
+        rows = sorted(
+            tasks.values(),
+            key=lambda item: (
+                order.get(item.get("hr_status"), 9),
+                -_to_float(item.get("added_time")),
+            ),
+        )
+
+        headers = [
+            ("种子", "min-width:240px"),
+            ("站点", "min-width:66px"),
+            ("状态", "min-width:70px"),
+            ("做种 已/需", "min-width:112px"),
+            ("分享率", "min-width:58px"),
+            ("截止 / 剩余", "min-width:112px"),
+        ]
+        header_row = {
+            "component": "tr",
+            "content": [
+                {
+                    "component": "th",
+                    "props": {"class": "text-start", "style": f"white-space:nowrap;{style}"},
+                    "text": name,
+                }
+                for name, style in headers
+            ],
+        }
+
+        body_rows = []
+        for task in rows[:200]:
+            status = task.get("hr_status") or _HR_PENDING
+            status_text = _HR_LABEL.get(status, status)
+            status_color = _HR_COLOR.get(status, "secondary")
+            need_hours = self._need_hours(task)
+            seed_hours = _to_float(task.get("seeding_time")) / 3600
+            percent = min(100.0, (seed_hours / need_hours * 100) if need_hours > 0 else 0.0)
+            deadline = self._deadline_of(task)
+            remain_hours = max(0.0, (deadline - now) / 3600)
+
+            if status == _HR_COMPLIANT:
+                remain_text = "已满足"
+            elif status == _HR_OVERDUE:
+                remain_text = "已超期"
+            else:
+                remain_text = f"剩 {remain_hours:.0f} 小时"
+
+            title = str(task.get("title") or task.get("hash") or "")
+            if len(title) > 46:
+                title = title[:44] + "…"
+
+            body_rows.append({
+                "component": "tr",
+                "content": [
+                    {
+                        "component": "td",
+                        "content": [
+                            {
+                                "component": "div",
+                                "props": {"class": "text-body-2 text-truncate", "style": "max-width:250px"},
+                                "text": title,
+                            },
+                            {
+                                "component": "div",
+                                "props": {"class": "text-caption text-medium-emphasis"},
+                                "text": f"{_fmt_ts(task.get('added_time'))} 纳入"
+                                        + ("（已删除）" if task.get("deleted") else ""),
+                            },
+                        ],
+                    },
+                    {"component": "td", "props": {"class": "text-caption", "style": "white-space:nowrap"},
+                     "text": task.get("site") or "-"},
+                    {
+                        "component": "td",
+                        "content": [{
+                            "component": "VChip",
+                            "props": {"size": "x-small", "color": status_color, "variant": "tonal"},
+                            "text": status_text,
+                        }],
+                    },
+                    {
+                        "component": "td",
+                        "props": {"style": "white-space:nowrap"},
+                        "content": [
+                            {
+                                "component": "div",
+                                "props": {"class": "text-caption"},
+                                "text": f"{seed_hours:.1f} / {need_hours:.0f} 小时",
+                            },
+                            {
+                                "component": "VProgressLinear",
+                                "props": {
+                                    "model-value": round(percent, 1),
+                                    "height": 6,
+                                    "color": status_color,
+                                    "rounded": True,
+                                },
+                            },
+                        ],
+                    },
+                    {"component": "td", "props": {"class": "text-caption", "style": "white-space:nowrap"},
+                     "text": f"{_to_float(task.get('ratio')):.2f}"},
+                    {
+                        "component": "td",
+                        "props": {"style": "white-space:nowrap"},
+                        "content": [
+                            {"component": "div", "props": {"class": "text-caption"}, "text": _fmt_ts(deadline)},
+                            {"component": "div", "props": {"class": "text-caption text-medium-emphasis"},
+                             "text": remain_text},
+                        ],
+                    },
+                ],
+            })
+
+        table = {
+            "component": "VTable",
+            "props": {"class": "text-sm mt-2", "hover": True},
+            "content": [
+                {"component": "thead", "content": [header_row]},
+                {"component": "tbody", "content": body_rows},
+            ],
+        }
+
+        if not body_rows:
+            table = {
+                "component": "VAlert",
+                "props": {
+                    "type": "info",
+                    "variant": "tonal",
+                    "class": "mt-2",
+                    "text": "还没有 H&R 记录。检查周期到点后会自动按站点纳入；也可点下面的「立即检查」。",
+                },
+            }
+
+        action_bar = {
+            "component": "VRow",
+            "props": {"class": "align-center mt-2"},
+            "content": [{
+                "component": "VCol",
+                "props": {"cols": 12},
+                "content": [
+                    {
+                        "component": "VBtn",
+                        "props": {"size": "small", "color": "primary", "variant": "flat", "class": "mr-2"},
+                        "text": "立即检查",
+                        "events": {"click": {"api": "plugin/QbTaskManager/hr/check", "method": "POST"}},
+                    },
+                    {
+                        "component": "span",
+                        "props": {"class": "text-caption text-medium-emphasis"},
+                        "text": f"周期 {self._hr_cron} · 要求做种 {self._hr_duration:.0f}"
+                                f" + {self._hr_additional:.0f} 小时或分享率 > {self._hr_ratio:.1f}"
+                                f" · 期限 {self._hr_deadline_days:.0f} 天 · 记录保留 {self._hr_cleanup_days:.0f} 天",
+                    },
+                ],
+            }],
+        }
+
+        return [{
+            "component": "VCard",
+            "props": {"variant": "flat"},
+            "content": [{
+                "component": "VCardText",
+                "content": [
+                    self._mode_bar(),
+                    {"component": "VRow", "content": stat_cards},
+                    action_bar,
+                    {"component": "VDivider", "props": {"class": "my-2"}},
+                    table,
+                ],
+            }],
+        }]
+
     def get_page(self) -> List[dict]:
-        """任务管理页面。"""
+        """详情页：任务列表 / H&R 管理 两个视图。"""
         if not self._enabled:
             return [{
                 "component": "VAlert",
                 "props": {"type": "warning", "variant": "tonal", "text": "插件未启用，请先在配置页启用。"},
             }]
+        if self._view == "hr":
+            return self._hr_page()
+        return self._tasks_page()
 
+    def _tasks_page(self) -> List[dict]:
+        """qB 任务列表视图。"""
         full_rows, rows, error = self._load_torrents()
         if error:
             return [{
@@ -1008,15 +1718,16 @@ class QbTaskManager(_PluginBase):
                 "component": "VCard",
                 "props": {"variant": "flat"},
                 "content": [{
-                    "component": "VCardText",
-                    "content": [
-                        {"component": "VRow", "content": stat_cards},
-                        filter_bar,
-                        speed_bar,
-                        {"component": "VDivider", "props": {"class": "my-2"}},
-                        table,
-                        pager,
-                    ],
+                "component": "VCardText",
+                "content": [
+                    self._mode_bar(),
+                    {"component": "VRow", "content": stat_cards},
+                    filter_bar,
+                    speed_bar,
+                    {"component": "VDivider", "props": {"class": "my-2"}},
+                    table,
+                    pager,
+                ],
                 }],
             }
         ]
