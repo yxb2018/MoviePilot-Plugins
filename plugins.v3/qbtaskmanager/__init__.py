@@ -116,7 +116,7 @@ class QbTaskManager(_PluginBase):
     plugin_name = "QB任务管理"
     plugin_desc = "在 MoviePilot 内管理 qBittorrent 任务，并按 tracker 自动识别 H&R 站点添加标签。"
     plugin_icon = "qbittorrent.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_author = "yxb2018"
     author_url = "https://github.com/yxb2018"
     plugin_config_prefix = "qbtaskmanager_"
@@ -473,6 +473,7 @@ class QbTaskManager(_PluginBase):
             {"path": "/tasks/stop", "endpoint": self.api_stop_all, "methods": ["POST"], "auth": "bear", "summary": "全部暂停"},
             {"path": "/speed/{limit}", "endpoint": self.api_speed, "methods": ["POST"], "auth": "bear", "summary": "全局限速"},
             {"path": "/hr/scan", "endpoint": self.api_hr_scan, "methods": ["POST"], "auth": "bear", "summary": "扫描 H&R 标签"},
+            {"path": "/diag", "endpoint": self.api_diag, "methods": ["GET"], "auth": "bear", "summary": "站点识别诊断"},
             {"path": "/view/filter/{status}", "endpoint": self.api_filter, "methods": ["POST"], "auth": "bear", "summary": "切换筛选"},
             {"path": "/view/page/{page}", "endpoint": self.api_page, "methods": ["POST"], "auth": "bear", "summary": "切换分页"},
             {"path": "/ping", "endpoint": self.api_ping, "methods": ["GET"], "auth": "bear", "summary": "刷新页面"},
@@ -538,6 +539,51 @@ class QbTaskManager(_PluginBase):
 
     def api_hr_scan(self) -> dict:
         return self.hr_scan()
+
+    def api_diag(self) -> dict:
+        """诊断接口：返回站点索引与种子字段的实际形态，便于排查站点识别失效。"""
+        info: Dict[str, Any] = {}
+        try:
+            indexers = SitesHelper().get_indexers() or []
+            info["indexer_count"] = len(indexers)
+            if indexers:
+                first = indexers[0]
+                if isinstance(first, dict):
+                    info["indexer_keys"] = sorted(str(k) for k in first.keys())
+                    info["indexer_sample"] = {str(k): str(v)[:120] for k, v in first.items()}
+                else:
+                    info["indexer_type"] = type(first).__name__
+                    info["indexer_keys"] = sorted(
+                        name for name in dir(first) if not name.startswith("_")
+                    )
+        except Exception as err:
+            info["indexer_error"] = str(err)
+
+        site_map = self._site_map()
+        info["site_map_size"] = len(site_map)
+        info["site_map_sample"] = dict(list(site_map.items())[:5])
+
+        client = self._client()
+        if not client:
+            info["client"] = "unavailable"
+            return info
+        torrents, error = client.get_torrents()
+        info["torrent_error"] = error
+        info["torrent_count"] = len(torrents or [])
+        if torrents:
+            sample = torrents[0]
+            info["torrent_keys"] = sorted(str(k) for k in sample.keys())
+            info["sample_tracker"] = str(sample.get("tracker") or "")[:200]
+            info["sample_magnet"] = str(sample.get("magnet_uri") or "")[:300]
+            info["sample_hosts"] = self._tracker_hosts(sample)
+            hosts: Dict[str, int] = {}
+            for item in torrents[:50]:
+                for host in self._tracker_hosts(item):
+                    hosts[host] = hosts.get(host, 0) + 1
+            info["hosts_top"] = dict(
+                sorted(hosts.items(), key=lambda kv: -kv[1])[:15]
+            )
+        return info
 
     def api_speed(self, limit: int) -> dict:
         """设置全局下载/上传限速，0 表示不限速。"""
