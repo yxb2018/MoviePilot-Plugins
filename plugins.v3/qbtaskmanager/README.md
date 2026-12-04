@@ -183,3 +183,18 @@ MP 的插件页面是 Vuetify JSON 渲染（`PageRender.vue`），没有弹窗�
 - 不 import `app.db.models`，不直接改宿主数据库
 - 破坏性操作（删除）默认关闭，且只删任务不删文件
 - 删除类动作只走 POST，避免浏览器预取误触发
+
+---
+
+## 开发踩坑（写 MP V3 插件页面时踩过的）
+
+1. **接口响应必须是严格三键信封** `{"success": bool, "message": str, "data": any}`。
+   宿主前端会校验：键必须**恰好**这三个，`success` 是 bool、`message` 是 str、`data` 存在。
+   返回 `{"success": true}` 这种两键/一键结构，点任何按钮都会弹「服务器返回了无效响应」。
+2. **`delete_torrents_tag` 删的是全局标签**（qB 的 `deleteTags`），会把标签从所有种子上一并摘掉。
+   只摘单个种子要用 `remove_torrents_tag(ids=[hash], tag=...)`（qB 的 `removeTags`）。
+3. **`SitesHelper().get_indexers()` 的 `domain` 是完整 URL**，要先取 hostname 再比对。
+4. **`get_torrents()` 返回 `(list, error)` 二元组**，别当成单个列表用。
+5. 通知走 `post_message` 时，若渠道异常会重试十几秒甚至更久，**不要放在 HTTP 请求线程里**，
+   否则反代（Lucky/Nginx）会 504，看起来像接口挂了。
+
