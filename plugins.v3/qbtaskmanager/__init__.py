@@ -9,6 +9,7 @@ QB任务管理：在 MoviePilot 内管理 qBittorrent 任务，并按 tracker �
    改为定时扫描 qB 全量任务，按 tracker 域名反查站点，命中配置站点即追加标签。
 """
 
+import json
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
@@ -116,7 +117,7 @@ class QbTaskManager(_PluginBase):
     plugin_name = "QB任务管理"
     plugin_desc = "在 MoviePilot 内管理 qBittorrent 任务，并按 tracker 自动识别 H&R 站点添加标签。"
     plugin_icon = "qbittorrent.png"
-    plugin_version = "1.0.4"
+    plugin_version = "1.1.0"
     plugin_author = "yxb2018"
     author_url = "https://github.com/yxb2018"
     plugin_config_prefix = "qbtaskmanager_"
@@ -134,6 +135,11 @@ class QbTaskManager(_PluginBase):
 
     _filter: str = "all"
     _page: int = 0
+
+    # 已处理过的种子 hash（hash -> 站点名）。只打一次标签，避免与 H&R 助手互相拉扯：
+    # H&R 助手在种子满足要求后会摘掉标签，若本插件每轮都按站点重新打回去，
+    # 就会形成「打标 → 判定已满足 → 摘标 → 再打标」的死循环，并且每轮重复推送通知。
+    _tagged: Dict[str, str] = {}
 
     # 插件为单实例运行，类级锁即可满足串行化需求
     _lock = threading.Lock()
@@ -159,6 +165,41 @@ class QbTaskManager(_PluginBase):
         self._allow_delete = bool(config.get("allow_delete"))
         self._filter = "all"
         self._page = 0
+        self._tagged = self._load_tagged()
+
+    # ------------------------------------------------------------------ 打标记忆
+
+    def _state_file(self):
+        """打标记忆文件路径（放在插件数据目录，重装不丢）。"""
+        try:
+            return self.get_data_path() / "hr_tagged.json"
+        except Exception:
+            return None
+
+    def _load_tagged(self) -> Dict[str, str]:
+        """读取已打标 hash 记录，读取失败按空处理。"""
+        path = self._state_file()
+        if not path or not path.exists():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items()}
+        except Exception as err:
+            logger.warning(f"QB任务管理：读取打标记录失败 {err}")
+        return {}
+
+    def _save_tagged(self) -> None:
+        """写回已打标 hash 记录，失败只记日志不影响主流程。"""
+        path = self._state_file()
+        if not path:
+            return
+        try:
+            path.write_text(
+                json.dumps(self._tagged, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception as err:
+            logger.warning(f"QB任务管理：写入打标记录失败 {err}")
 
     def get_state(self) -> bool:
         return self._enabled
@@ -301,28 +342,61 @@ class QbTaskManager(_PluginBase):
 
         added = 0
         matched = 0
+        skipped = 0
         by_site: Dict[str, Dict[str, int]] = {}
+        dirty = False
         with self._lock:
+            live_hashes = set()
             for torrent in torrents:
+                torrent_hash = str(torrent.get("hash") or "")
+                if torrent_hash:
+                    live_hashes.add(torrent_hash)
                 site = self._resolve_site(torrent, site_map)
                 if not site or site not in self._hr_sites:
                     continue
                 matched += 1
-                bucket = by_site.setdefault(site, {"matched": 0, "added": 0})
+                bucket = by_site.setdefault(site, {"matched": 0, "added": 0, "skipped": 0})
                 bucket["matched"] += 1
                 tags = [item.strip() for item in str(torrent.get("tags") or "").split(",") if item.strip()]
                 if self._hr_tag in tags:
+                    # 已带标签：记入记忆，避免 H&R 助手摘标后又被本插件打回去
+                    if torrent_hash and torrent_hash not in self._tagged:
+                        self._tagged[torrent_hash] = site
+                        dirty = True
                     continue
-                torrent_hash = torrent.get("hash")
                 if not torrent_hash:
+                    continue
+                if torrent_hash in self._tagged:
+                    # 处理过且标签已被摘掉（通常是 H&R 已满足），不再重复打
+                    skipped += 1
+                    bucket["skipped"] += 1
                     continue
                 if client.set_torrents_tag(ids=torrent_hash, tags=[self._hr_tag]):
                     added += 1
                     bucket["added"] += 1
+                    self._tagged[torrent_hash] = site
+                    dirty = True
                     logger.info(f"QB任务管理：{site} 任务已添加 {self._hr_tag} 标签 - {torrent.get('name')}")
 
-        logger.info(f"QB任务管理：H&R 扫描完成，命中 {matched} 个任务，新增标签 {added} 个")
-        return {"success": True, "matched": matched, "added": added, "by_site": by_site}
+            # 清理 qB 中已不存在的 hash，避免记录无限增长
+            stale = [key for key in self._tagged if key not in live_hashes]
+            for key in stale:
+                self._tagged.pop(key, None)
+                dirty = True
+            if dirty:
+                self._save_tagged()
+
+        logger.info(
+            f"QB任务管理：H&R 扫描完成，命中 {matched} 个任务，新增标签 {added} 个，"
+            f"已处理过跳过 {skipped} 个"
+        )
+        return {
+            "success": True,
+            "matched": matched,
+            "added": added,
+            "skipped": skipped,
+            "by_site": by_site,
+        }
 
     # ------------------------------------------------------------------ 配置页
 
