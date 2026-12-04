@@ -46,7 +46,8 @@ qB 全量任务，用一个页面把常用操作补齐；同时接管 H&R 生命
 做种时长 > (hr_duration + hr_additional) 小时   或   分享率 > hr_ratio
 ```
 
-满足其一即达标，立刻摘掉 `H&R` 标签并记下达成时间。截止时间 = 纳入时间 + `hr_deadline_days` 天。
+满足其一即达标，立刻摘掉 `H&R` 标签并记下达成时间。
+截止时间 = **开始做种的时间**（qB 的 `completion_on`，即下载完成时刻；缺失时回退添加时间）+ `hr_deadline_days` 天。
 
 **记录清理**：已满足且达成时间超过 `hr_cleanup_days` 天 → 删；已删除且删除时间超过同样天数 → 删。
 `hr_cleanup_days <= 0` 表示永久保留。
@@ -102,7 +103,7 @@ v1.x 的做法是「本插件只打标，判定与摘标交给 H&R 助手」，�
 | hr_duration | 144 | 站点要求的 H&R 做种小时数 |
 | hr_additional | 24 | 在 H&R 要求之上额外多做的种（小时） |
 | hr_ratio | 99 | 分享率达标线，超过即算完成（99 视为「只能靠时长」） |
-| hr_deadline_days | 14 | 多少天内必须达标，超期标记已过期 |
+| hr_deadline_days | 14 | 多少天内必须达标（从开始做种起算），超期标记已过期 |
 | hr_cleanup_days | 7 | 已满足 / 已删除记录保留天数，≤0 不清理 |
 | hr_notify | always | 通知模式：always 全推 / on_error 只推异常 / none 关闭 |
 | hr_notify_channels | 空 | 通知渠道多选（自动读取 MP 已启用的渠道），空 = 系统默认路由 |
