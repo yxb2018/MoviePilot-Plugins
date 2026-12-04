@@ -1,0 +1,15 @@
+{
+  "QbTaskManager": {
+    "name": "QB任务管理",
+    "description": "在 MoviePilot 内管理 qBittorrent 任务，并按 tracker 自动识别 H&R 站点添加标签。",
+    "labels": "下载器",
+    "version": "1.0.0",
+    "icon": "qbittorrent.png",
+    "author": "yxb2018",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v1.0.0": "首次发布：qB 任务列表与常用操作，按 tracker 识别 H&R 站点并自动追加标签。"
+    }
+  }
+}

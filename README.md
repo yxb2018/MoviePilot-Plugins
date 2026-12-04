@@ -1,6 +1,6 @@
 # yxb2018/MoviePilot-Plugins · MoviePilot V3 插件仓库
 
-本仓库包含两个 MoviePilot V3 插件：**下载目录空间清理（DownloadsCleaner）** 与 **PT 媒体库检测（PtLibraryCheck）**。仓库原名 `DownloadsCleaner`，随着插件数量增加已改名为 `MoviePilot-Plugins`（旧地址由 GitHub 自动跳转，raw 地址不会，请使用新地址）。
+本仓库包含三个 MoviePilot V3 插件：**下载目录空间清理（DownloadsCleaner）**、**PT 媒体库检测（PtLibraryCheck）** 与 **QB任务管理（QbTaskManager）**。仓库原名 `DownloadsCleaner`，随着插件数量增加已改名为 `MoviePilot-Plugins`（旧地址由 GitHub 自动跳转，raw 地址不会，请使用新地址）。
 
 ## 插件一：下载目录空间清理（DownloadsCleaner）
 
@@ -140,6 +140,53 @@ GET /api/v1/plugin/PtLibraryCheck/check?title=<标题>[&subtitle=<副标题>][&i
   地址/Key 由油猴菜单录入并只存在 Tampermonkey 存储里），说明见 `userscripts/README.md`
 - 油猴脚本已发布到 GreasyFork：<https://greasyfork.org/zh-CN/scripts/601229>
 
+## 本仓库的第三个插件：QB任务管理（QbTaskManager）
+
+在 MoviePilot 里直接管 qBittorrent 任务，并自动给 H&R 站点的种子打标签。
+
+MP 原生「下载管理」只展示下载中的种子，做种中 / 已暂停 / 出错的任务没有统一入口；本插件
+拉取 qB 全量任务，用一个页面把常用操作补齐。
+
+### 功能
+
+- **任务列表**：统计卡（总数 / 下载中 / 做种中 / 已暂停 / 错误）、状态筛选、分页，
+  每行显示进度条、上下行速度、分享率、做种时长、标签、大小、站点、分类
+- **常用操作**：单任务开始/暂停、单任务限速（KB/s，0 为不限）、全局限速、
+  全部开始 / 全部暂停；删除默认关闭，需在配置里显式打开「允许页面删除任务」
+- **H&R 自动标签**：定时（默认每 10 分钟）扫描 qB 全量任务，按 **tracker 域名**反查
+  MP 已配置的站点，命中配置站点且尚无标签的，自动追加 H&R 标签；页面上也可手动触发一次扫描
+- **不依赖下载事件**：MP 原生 H&R 助手靠 `EventType.DownloadAdded` 里的 `TorrentInfo.site` 判站点，
+  而 RSS 直接下载（订阅动作设为「下载」）构造的 `TorrentInfo` 不带站点，会被判定为
+  「站点 None，跳过处理」。本插件改为从种子自身的 tracker / magnet 反查，RSS 直下的种子同样能识别。
+  打上标签后，H&R 助手的「按标签补录」路径会在下一轮把它纳入管理。
+
+### 安装与配置
+
+1. 把本仓库加入 `PLUGIN_MARKET`（已加过的可跳过），在插件市场搜索「QB任务管理」安装
+2. 配置项：
+
+| 配置 | 默认 | 作用 |
+|------|------|------|
+| enabled | 关 | 启用插件 |
+| downloader | 空=自动 | 选择 qBittorrent 下载器实例（自动读取 MP 下载器配置） |
+| page_size | 20 | 每页任务数（5–200） |
+| allow_delete | 关 | 允许页面删除任务（只删任务，不删文件） |
+| hr_enabled | 开 | 启用 H&R 自动标签 |
+| hr_tag | `H&R` | 追加的标签名，需与 H&R 助手识别的一致 |
+| hr_sites | 空 | H&R 站点多选（取 MP 站点列表里的站点名） |
+| hr_cron | `*/10 * * * *` | 扫描周期（cron，非法表达式回退每 10 分钟） |
+
+3. 扫描只追加标签，**不会暂停、限速或删除任务**
+
+### 说明
+
+- 站点识别：先取 `tracker` 域名的 host，再取 `magnet_uri` 里所有 `tr=` 参数；
+  命中站点主域或其子域即算命中。若 tracker 域名与站点主域不同，插件内置了少量别名映射
+  （如 `tracker.cinefiles.info → audiences.me`、`chdbits.xyz` / `rainbowisland.co → ptchdbits.co`）
+- 插件代码：`plugins.v3/qbtaskmanager/`，清单：`package.v3.json`，图标：`icons/qbittorrent.png`
+- 已知限制：MP 的插件页面是 Vuetify JSON 渲染，没有弹窗输入控件，因此不支持改分类/保存路径、
+  添加种子、peer 与 tracker 明细、上下行分离限速；这些仍需去 qB 原生 WebUI 操作
+
 ## License
 
 MIT
@@ -150,6 +197,6 @@ MIT
   元数据写入 `package.v3.json`，`version` / `history` 顶部条目 / 类内 `plugin_version` 三处一致
   （`python scripts/check_versions.py` 可自检）；
 - 宿主导入走稳定 SDK（`app.sdk.*`），仅保留旧路径兜底以兼容早期 V3 宿主；
-- 两个插件均声明 `release: false`：直接从仓库文件安装，不使用 GitHub Release 压缩包分发
+- 三个插件均声明 `release: false`：直接从仓库文件安装，不使用 GitHub Release 压缩包分发
   （本仓库没有自动打包工作流，声明 release=true 会指向不存在的压缩包）；
 - 测试不放在插件源码目录内（避免市场同步时把测试复制进运行目录）。
