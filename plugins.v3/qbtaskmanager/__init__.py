@@ -116,7 +116,7 @@ class QbTaskManager(_PluginBase):
     plugin_name = "QB任务管理"
     plugin_desc = "在 MoviePilot 内管理 qBittorrent 任务，并按 tracker 自动识别 H&R 站点添加标签。"
     plugin_icon = "qbittorrent.png"
-    plugin_version = "1.0.2"
+    plugin_version = "1.0.3"
     plugin_author = "yxb2018"
     author_url = "https://github.com/yxb2018"
     plugin_config_prefix = "qbtaskmanager_"
@@ -743,13 +743,26 @@ class QbTaskManager(_PluginBase):
             ],
         }
 
-        # 表头
-        headers = ["任务", "状态", "进度", "速度", "分享率", "做种", "标签", "操作"]
+        # 表头（显式给最小宽度，避免窄屏下「做种」等列被压成竖排）
+        headers = [
+            ("任务", "min-width:300px"),
+            ("状态", "min-width:72px"),
+            ("进度", "min-width:110px"),
+            ("速度", "min-width:88px"),
+            ("分享率", "min-width:64px"),
+            ("做种", "min-width:84px"),
+            ("标签", "min-width:150px"),
+            ("操作", "min-width:210px"),
+        ]
         header_row = {
             "component": "tr",
             "content": [
-                {"component": "th", "props": {"class": "text-start"}, "text": name}
-                for name in headers
+                {
+                    "component": "th",
+                    "props": {"class": "text-start", "style": f"white-space:nowrap;{style}"},
+                    "text": name,
+                }
+                for name, style in headers
             ],
         }
 
@@ -828,13 +841,14 @@ class QbTaskManager(_PluginBase):
                     },
                     {
                         "component": "td",
+                        "props": {"style": "white-space:nowrap"},
                         "content": [
                             {"component": "div", "props": {"class": "text-caption"}, "text": f"↓ {_fmt_speed(item.get('dlspeed'))}"},
                             {"component": "div", "props": {"class": "text-caption"}, "text": f"↑ {_fmt_speed(item.get('upspeed'))}"},
                         ],
                     },
-                    {"component": "td", "props": {"class": "text-caption"}, "text": ratio_text},
-                    {"component": "td", "props": {"class": "text-caption"}, "text": _fmt_duration(seeding_time)},
+                    {"component": "td", "props": {"class": "text-caption", "style": "white-space:nowrap"}, "text": ratio_text},
+                    {"component": "td", "props": {"class": "text-caption", "style": "white-space:nowrap"}, "text": _fmt_duration(seeding_time)},
                     {
                         "component": "td",
                         "props": {"style": "max-width:160px"},
