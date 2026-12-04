@@ -112,12 +112,13 @@
     "name": "QB任务管理",
     "description": "在 MoviePilot 内直接管理 qBittorrent 任务：统计、筛选、启停、限速、删除，并按种子 tracker 域名反查站点，自动为 H&R 站点任务追加标签（不依赖下载事件里的站点信息，RSS 直下同样生效）。",
     "labels": "下载器",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "icon": "qbittorrent.png",
     "author": "yxb2018",
     "level": 1,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.0.2": "修复站点识别失效：宿主 get_indexers() 返回的 domain 是完整 URL（https://ptchdbits.co/），此前直接当作裸域名建映射，导致所有 tracker 都匹配不上、站点列全是 -、H&R 扫描永远命中 0。改为先取 hostname 再比对，同时兼容裸域名写法；/diag 诊断接口只输出字段名与脱敏样例。",
       "v1.0.1": "新增 /diag 诊断接口：输出站点索引键名、种子字段清单与 tracker host 统计，便于排查站点识别失效。",
       "v1.0.0": "首次发布：qB 任务列表（统计卡/状态筛选/分页/进度/速度/分享率/做种时长/标签），支持单任务启停、单任务与全局限速、可选的删除任务；H&R 标签按 tracker 域名反查站点自动追加，支持 cron 定时扫描与手动触发，命中结果按站点汇总。"
     }

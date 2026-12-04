@@ -116,7 +116,7 @@ class QbTaskManager(_PluginBase):
     plugin_name = "QB任务管理"
     plugin_desc = "在 MoviePilot 内管理 qBittorrent 任务，并按 tracker 自动识别 H&R 站点添加标签。"
     plugin_icon = "qbittorrent.png"
-    plugin_version = "1.0.1"
+    plugin_version = "1.0.2"
     plugin_author = "yxb2018"
     author_url = "https://github.com/yxb2018"
     plugin_config_prefix = "qbtaskmanager_"
@@ -217,17 +217,35 @@ class QbTaskManager(_PluginBase):
         return str(value or "").strip()
 
     def _site_map(self) -> Dict[str, str]:
-        """构建 站点域名 -> 站点名 的映射。"""
+        """构建 站点域名 -> 站点名 的映射。
+
+        注意：宿主 get_indexers() 的 domain 字段实测是完整 URL（如
+        https://ptchdbits.co/），不是裸域名，必须先取 hostname 再比对，
+        否则任何 tracker 都匹配不上。
+        """
         mapping: Dict[str, str] = {}
         try:
             for indexer in SitesHelper().get_indexers() or []:
-                domain = self._indexer_field(indexer, "domain").lower()
+                raw = self._indexer_field(indexer, "domain") or self._indexer_field(indexer, "url")
                 name = self._indexer_field(indexer, "name")
+                domain = self._domain_of(raw)
                 if domain and name:
                     mapping[domain] = name
         except Exception as err:
             logger.error(f"QB任务管理：读取站点列表失败 {err}")
         return mapping
+
+    @staticmethod
+    def _domain_of(value: str) -> str:
+        """把站点 domain 字段归一为裸域名，兼容 URL 与裸域名两种写法。"""
+        text = str(value or "").strip().lower()
+        if not text:
+            return ""
+        if "://" in text:
+            text = urlparse(text).hostname or ""
+        else:
+            text = text.split("/")[0].split(":")[0]
+        return text.strip(".")
 
     @staticmethod
     def _tracker_hosts(torrent: Any) -> List[str]:
@@ -541,8 +559,12 @@ class QbTaskManager(_PluginBase):
         return self.hr_scan()
 
     def api_diag(self) -> dict:
-        """诊断接口：返回站点索引与种子字段的实际形态，便于排查站点识别失效。"""
+        """诊断接口：返回站点索引与种子字段的实际形态，便于排查站点识别失效。
+
+        只输出字段名与脱敏样例，绝不返回 cookie / rss passkey / token 等凭据。
+        """
         info: Dict[str, Any] = {}
+        safe_keys = ("id", "name", "domain", "url", "public", "is_active")
         try:
             indexers = SitesHelper().get_indexers() or []
             info["indexer_count"] = len(indexers)
@@ -550,7 +572,10 @@ class QbTaskManager(_PluginBase):
                 first = indexers[0]
                 if isinstance(first, dict):
                     info["indexer_keys"] = sorted(str(k) for k in first.keys())
-                    info["indexer_sample"] = {str(k): str(v)[:120] for k, v in first.items()}
+                    info["indexer_sample"] = {
+                        key: str(first.get(key))[:120]
+                        for key in safe_keys if key in first
+                    }
                 else:
                     info["indexer_type"] = type(first).__name__
                     info["indexer_keys"] = sorted(
@@ -574,7 +599,6 @@ class QbTaskManager(_PluginBase):
             sample = torrents[0]
             info["torrent_keys"] = sorted(str(k) for k in sample.keys())
             info["sample_tracker"] = str(sample.get("tracker") or "")[:200]
-            info["sample_magnet"] = str(sample.get("magnet_uri") or "")[:300]
             info["sample_hosts"] = self._tracker_hosts(sample)
             hosts: Dict[str, int] = {}
             for item in torrents[:50]:
