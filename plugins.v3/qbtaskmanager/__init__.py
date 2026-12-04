@@ -197,7 +197,7 @@ class QbTaskManager(_PluginBase):
                    "并内置 H&R 管理：按 tracker 识别 H&R 站点自动打标，跟踪做种时长与分享率，"
                    "满足后摘标、超期告警、删除告警与记录自动清理。")
     plugin_icon = "qbittorrent.png"
-    plugin_version = "2.0.0"
+    plugin_version = "2.0.1"
     plugin_author = "yxb2018"
     author_url = "https://github.com/yxb2018"
     plugin_config_prefix = "qbtaskmanager_"
@@ -500,6 +500,33 @@ class QbTaskManager(_PluginBase):
             return True
         return _to_float(task.get("ratio")) > _to_float(task.get("hr_ratio"))
 
+    def _tag(self, client: Any, torrent_hash: str, title: Any = "") -> bool:
+        """给单个种子追加 H&R 标签。"""
+        try:
+            ok = client.set_torrents_tag(ids=[torrent_hash], tags=[self._hr_tag])
+        except Exception as err:
+            logger.warning(f"QB任务管理：添加 {self._hr_tag} 标签失败 [{torrent_hash[:8]}]：{err}")
+            return False
+        if ok:
+            logger.info(f"QB任务管理：任务已添加 {self._hr_tag} 标签 - {title or torrent_hash[:8]}")
+        return bool(ok)
+
+    def _untag(self, client: Any, torrent_hash: str) -> bool:
+        """移除单个种子的 H&R 标签。
+
+        注意：不能用 delete_torrents_tag —— 它对应 qB 的 deleteTags，会把标签从**全局**
+        删掉（连同其它进行中种子的标签一起消失），只能整批重打。这里用 removeTags 语义的
+        remove_torrents_tag，只摘这一个种子。
+        """
+        remover = getattr(client, "remove_torrents_tag", None)
+        try:
+            if callable(remover):
+                return bool(remover(ids=[torrent_hash], tag=self._hr_tag))
+            logger.warning("QB任务管理：当前下载器模块不支持 remove_torrents_tag，跳过摘标")
+        except Exception as err:
+            logger.warning(f"QB任务管理：移除 {self._hr_tag} 标签失败 [{torrent_hash[:8]}]：{err}")
+        return False
+
     def _cleanup(self, tasks: Dict[str, Dict[str, Any]], now: float) -> int:
         """清理满足条件或已删除且超出保留天数的记录。"""
         if self._hr_cleanup_days <= 0:
@@ -617,13 +644,8 @@ class QbTaskManager(_PluginBase):
                 if self._meets(task):
                     continue
 
-                if not has_tag:
-                    if client.set_torrents_tag(ids=torrent_hash, tags=[self._hr_tag]):
-                        result["tagged"] += 1
-                        logger.info(
-                            f"QB任务管理：{task.get('site') or '未知站点'} 任务已添加 "
-                            f"{self._hr_tag} 标签 - {task.get('title')}"
-                        )
+                if not has_tag and self._tag(client, torrent_hash, task.get("title")):
+                    result["tagged"] += 1
 
             # 2) 下载器里已经没有的种子 -> 标记已删除
             for torrent_hash, task in list(tasks.items()):
@@ -643,7 +665,7 @@ class QbTaskManager(_PluginBase):
                     task["met_time"] = now
                     result["compliant"] += 1
                     compliant_tasks.append(task)
-                    if client.delete_torrents_tag(ids=torrent_hash, tag=self._hr_tag):
+                    if self._untag(client, torrent_hash):
                         result["untagged"] += 1
                 elif now > self._deadline_of(task):
                     task["hr_status"] = _HR_OVERDUE
