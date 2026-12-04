@@ -87,6 +87,20 @@ _NOTIFY_LABEL = {
 
 
 
+def _ok(data: Any = None, message: str = "") -> Dict[str, Any]:
+    """插件接口的成功信封。
+
+    宿主前端（PageRender）会校验响应信封：键必须**恰好**是 success / message / data 三个，
+    且 success 为 bool、message 为 str、data 存在。少一个键就弹「服务器返回了无效响应」。
+    """
+    return {"success": True, "message": message, "data": data}
+
+
+def _fail(message: str, data: Any = None) -> Dict[str, Any]:
+    """插件接口的失败信封，同上。"""
+    return {"success": False, "message": message, "data": data}
+
+
 def _to_float(value: Any, default: float = 0.0) -> float:
     """安全转 float，空值/非法值回退默认。"""
     if value is None or value == "":
@@ -197,7 +211,7 @@ class QbTaskManager(_PluginBase):
                    "并内置 H&R 管理：按 tracker 识别 H&R 站点自动打标，跟踪做种时长与分享率，"
                    "满足后摘标、超期告警、删除告警与记录自动清理。")
     plugin_icon = "qbittorrent.png"
-    plugin_version = "2.0.2"
+    plugin_version = "2.0.3"
     plugin_author = "yxb2018"
     author_url = "https://github.com/yxb2018"
     plugin_config_prefix = "qbtaskmanager_"
@@ -1053,65 +1067,70 @@ class QbTaskManager(_PluginBase):
         ]
 
     def api_ping(self) -> dict:
-        return {"success": True}
+        return _ok()
 
     def api_start(self, torrent_hash: str) -> dict:
         client = self._client()
         ok = bool(client and client.start_torrents(ids=torrent_hash))
-        return {"success": ok}
+        return _ok({"ok": ok}) if ok else _fail("启动失败")
 
     def api_stop(self, torrent_hash: str) -> dict:
         client = self._client()
         ok = bool(client and client.stop_torrents(ids=torrent_hash))
-        return {"success": ok}
+        return _ok({"ok": ok}) if ok else _fail("暂停失败")
 
     def api_delete(self, torrent_hash: str) -> dict:
         if not self._allow_delete:
-            return {"success": False, "message": "未开启删除权限"}
+            return _fail("未开启删除权限")
         client = self._client()
         ok = bool(client and client.delete_torrents(delete_file=False, ids=torrent_hash))
-        return {"success": ok}
+        return _ok({"ok": ok}) if ok else _fail("删除失败")
 
     def api_limit(self, torrent_hash: str, limit: int) -> dict:
         client = self._client()
         if not client:
-            return {"success": False}
+            return _fail("下载器不可用")
         value = max(0, int(limit))
         ok = bool(client.change_torrent(hash_string=torrent_hash, download_limit=value, upload_limit=value))
-        return {"success": ok}
+        return _ok({"ok": ok}) if ok else _fail("限速设置失败")
 
     def api_start_all(self) -> dict:
         client = self._client()
         if not client:
-            return {"success": False}
+            return _fail("下载器不可用")
         torrents, error = client.get_torrents()
         if error:
-            return {"success": False}
+            return _fail("读取任务失败")
         hashes = [
             item.get("hash") for item in torrents
             if item.get("hash") and _state_group(item.get("state")) == "paused"
         ]
         if not hashes:
-            return {"success": True, "count": 0}
-        return {"success": bool(client.start_torrents(ids=hashes)), "count": len(hashes)}
+            return _ok({"count": 0})
+        ok = bool(client.start_torrents(ids=hashes))
+        return _ok({"count": len(hashes)}) if ok else _fail("批量启动失败")
 
     def api_stop_all(self) -> dict:
         client = self._client()
         if not client:
-            return {"success": False}
+            return _fail("下载器不可用")
         torrents, error = client.get_torrents()
         if error:
-            return {"success": False}
+            return _fail("读取任务失败")
         hashes = [
             item.get("hash") for item in torrents
             if item.get("hash") and _state_group(item.get("state")) in ("downloading", "seeding")
         ]
         if not hashes:
-            return {"success": True, "count": 0}
-        return {"success": bool(client.stop_torrents(ids=hashes)), "count": len(hashes)}
+            return _ok({"count": 0})
+        ok = bool(client.stop_torrents(ids=hashes))
+        return _ok({"count": len(hashes)}) if ok else _fail("批量暂停失败")
 
     def api_hr_scan(self) -> dict:
-        return self.hr_scan()
+        result = self.hr_scan() or {}
+        if result.get("success"):
+            return _ok(result)
+        return _fail(result.get("message") or "H&R 检查失败", result)
 
     def api_diag(self) -> dict:
         """诊断接口：返回站点索引与种子字段的实际形态，便于排查站点识别失效。
@@ -1146,7 +1165,7 @@ class QbTaskManager(_PluginBase):
         client = self._client()
         if not client:
             info["client"] = "unavailable"
-            return info
+            return _ok(info)
         torrents, error = client.get_torrents()
         info["torrent_error"] = error
         info["torrent_count"] = len(torrents or [])
@@ -1162,30 +1181,31 @@ class QbTaskManager(_PluginBase):
             info["hosts_top"] = dict(
                 sorted(hosts.items(), key=lambda kv: -kv[1])[:15]
             )
-        return info
+        return _ok(info)
 
     def api_speed(self, limit: int) -> dict:
         """设置全局下载/上传限速，0 表示不限速。"""
         client = self._client()
         if not client:
-            return {"success": False}
+            return _fail("下载器不可用")
         value = max(0, int(limit))
-        return {"success": bool(client.set_speed_limit(download_limit=value, upload_limit=value))}
+        ok = bool(client.set_speed_limit(download_limit=value, upload_limit=value))
+        return _ok({"limit": value}) if ok else _fail("限速设置失败")
 
     def api_filter(self, status: str) -> dict:
         self._filter = status if status in ("all", "downloading", "seeding", "paused", "error") else "all"
         self._page = 0
-        return {"success": True}
+        return _ok({"filter": self._filter})
 
     def api_mode(self, mode: str) -> dict:
         """切换视图：tasks 任务列表 / hr H&R 管理。"""
         self._view = mode if mode in ("tasks", "hr") else "tasks"
         self._page = 0
-        return {"success": True}
+        return _ok({"view": self._view})
 
     def api_page(self, page: int) -> dict:
         self._page = max(0, int(page))
-        return {"success": True}
+        return _ok({"page": self._page})
 
     # ------------------------------------------------------------------ 页面
 
