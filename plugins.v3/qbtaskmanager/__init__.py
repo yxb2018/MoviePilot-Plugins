@@ -116,7 +116,7 @@ class QbTaskManager(_PluginBase):
     plugin_name = "QB任务管理"
     plugin_desc = "在 MoviePilot 内管理 qBittorrent 任务，并按 tracker 自动识别 H&R 站点添加标签。"
     plugin_icon = "qbittorrent.png"
-    plugin_version = "1.0.3"
+    plugin_version = "1.0.4"
     plugin_author = "yxb2018"
     author_url = "https://github.com/yxb2018"
     plugin_config_prefix = "qbtaskmanager_"
@@ -743,16 +743,15 @@ class QbTaskManager(_PluginBase):
             ],
         }
 
-        # 表头（显式给最小宽度，避免窄屏下「做种」等列被压成竖排）
+        # 表头（显式给最小宽度，避免窄屏下文字被压成竖排）
         headers = [
-            ("任务", "min-width:300px"),
-            ("状态", "min-width:72px"),
-            ("进度", "min-width:110px"),
-            ("速度", "min-width:88px"),
-            ("分享率", "min-width:64px"),
-            ("做种", "min-width:84px"),
-            ("标签", "min-width:150px"),
-            ("操作", "min-width:210px"),
+            ("任务", "min-width:230px"),
+            ("状态", "min-width:66px"),
+            ("进度", "min-width:92px"),
+            ("速度", "min-width:78px"),
+            ("分享/做种", "min-width:88px"),
+            ("标签", "min-width:120px"),
+            ("操作", "min-width:168px"),
         ]
         header_row = {
             "component": "tr",
@@ -777,10 +776,13 @@ class QbTaskManager(_PluginBase):
             }.get(group, "secondary")
 
             name = str(item.get("name") or "")
-            if len(name) > 70:
-                name = name[:67] + "..."
+            if len(name) > 52:
+                name = name[:50] + "…"
             site = self._resolve_site(item, site_map) or "-"
-            category = str(item.get("category") or "").strip() or "-"
+            category = str(item.get("category") or "").strip()
+            sub_text = f"{_fmt_size(item.get('total_size'))} · {site}"
+            if category:
+                sub_text = f"{sub_text} · {category}"
             tags = str(item.get("tags") or "").strip() or "-"
             progress = float(item.get("progress") or 0) * 100
             ratio = item.get("ratio")
@@ -796,10 +798,10 @@ class QbTaskManager(_PluginBase):
                 actions.append(btn("开始", f"plugin/QbTaskManager/task/{torrent_hash}/start", color="success"))
             else:
                 actions.append(btn("暂停", f"plugin/QbTaskManager/task/{torrent_hash}/stop", color="warning"))
-            actions.append(btn("限1M", f"plugin/QbTaskManager/task/{torrent_hash}/limit/1024", color="secondary"))
-            actions.append(btn("不限", f"plugin/QbTaskManager/task/{torrent_hash}/limit/0", color="secondary"))
+            actions.append(btn("1M", f"plugin/QbTaskManager/task/{torrent_hash}/limit/1024", color="secondary"))
+            actions.append(btn("∞", f"plugin/QbTaskManager/task/{torrent_hash}/limit/0", color="secondary"))
             if self._allow_delete:
-                actions.append(btn("删除", f"plugin/QbTaskManager/task/{torrent_hash}/delete", color="error", variant="text"))
+                actions.append(btn("删", f"plugin/QbTaskManager/task/{torrent_hash}/delete", color="error", variant="text"))
 
             body_rows.append({
                 "component": "tr",
@@ -807,11 +809,15 @@ class QbTaskManager(_PluginBase):
                     {
                         "component": "td",
                         "content": [
-                            {"component": "div", "props": {"class": "text-body-2"}, "text": name},
                             {
                                 "component": "div",
-                                "props": {"class": "text-caption text-medium-emphasis"},
-                                "text": f"{_fmt_size(item.get('total_size'))} · {site} · {category}",
+                                "props": {"class": "text-body-2 text-truncate", "style": "max-width:240px"},
+                                "text": name,
+                            },
+                            {
+                                "component": "div",
+                                "props": {"class": "text-caption text-medium-emphasis text-truncate"},
+                                "text": sub_text,
                             },
                         ],
                     },
@@ -847,11 +853,17 @@ class QbTaskManager(_PluginBase):
                             {"component": "div", "props": {"class": "text-caption"}, "text": f"↑ {_fmt_speed(item.get('upspeed'))}"},
                         ],
                     },
-                    {"component": "td", "props": {"class": "text-caption", "style": "white-space:nowrap"}, "text": ratio_text},
-                    {"component": "td", "props": {"class": "text-caption", "style": "white-space:nowrap"}, "text": _fmt_duration(seeding_time)},
                     {
                         "component": "td",
-                        "props": {"style": "max-width:160px"},
+                        "props": {"style": "white-space:nowrap"},
+                        "content": [
+                            {"component": "div", "props": {"class": "text-caption"}, "text": ratio_text},
+                            {"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": _fmt_duration(seeding_time)},
+                        ],
+                    },
+                    {
+                        "component": "td",
+                        "props": {"style": "max-width:130px"},
                         "content": [{
                             "component": "div",
                             "props": {"class": "text-caption text-truncate"},
@@ -860,7 +872,7 @@ class QbTaskManager(_PluginBase):
                     },
                     {
                         "component": "td",
-                        "props": {"style": "min-width:210px"},
+                        "props": {"style": "white-space:nowrap"},
                         "content": actions,
                     },
                 ],
