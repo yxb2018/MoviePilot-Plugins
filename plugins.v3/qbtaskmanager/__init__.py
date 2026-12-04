@@ -212,7 +212,7 @@ class QbTaskManager(_PluginBase):
                    "并内置 H&R 管理：按 tracker 识别 H&R 站点自动打标，跟踪做种时长与分享率，"
                    "满足后摘标、超期告警、删除告警与记录自动清理。")
     plugin_icon = "qbittorrent.png"
-    plugin_version = "2.0.5"
+    plugin_version = "2.0.6"
     plugin_author = "yxb2018"
     author_url = "https://github.com/yxb2018"
     plugin_config_prefix = "qbtaskmanager_"
@@ -480,6 +480,8 @@ class QbTaskManager(_PluginBase):
             "site": site,
             "title": str(torrent.get("name") or ""),
             "added_time": now,
+            # H&R 期限起算点：下载完成（开始做种）的时刻，拿不到再回退添加时间
+            "seed_since": _to_float(torrent.get("completion_on")) or _to_float(torrent.get("added_on")) or now,
             "hr_status": _HR_IN_PROGRESS,
             "hr_duration": conf["hr_duration"],
             "additional_seed_time": conf["additional_seed_time"],
@@ -504,11 +506,19 @@ class QbTaskManager(_PluginBase):
         task["seeding_time"] = _to_float(torrent.get("seeding_time"))
         task["uploaded"] = _to_float(torrent.get("uploaded"))
         task["downloaded"] = _to_float(torrent.get("downloaded"))
+        # 兼容旧记录：首次见到时补做种起始时间，之后保持稳定不再变
+        if not _to_float(task.get("seed_since")):
+            task["seed_since"] = (
+                _to_float(torrent.get("completion_on"))
+                or _to_float(torrent.get("added_on"))
+                or _to_float(task.get("added_time"))
+            )
 
     @staticmethod
     def _deadline_of(task: Dict[str, Any]) -> float:
-        """H&R 截止时间戳。"""
-        return _to_float(task.get("added_time")) + _to_float(task.get("hr_deadline_days"), 14.0) * 86400
+        """H&R 截止时间戳 = 开始做种时间 + 期限天数。"""
+        base = _to_float(task.get("seed_since")) or _to_float(task.get("added_time"))
+        return base + _to_float(task.get("hr_deadline_days"), 14.0) * 86400
 
     def _need_hours(self, task: Dict[str, Any]) -> float:
         """所需做种时长（小时）= H&R时间 + 附加做种时间。"""
