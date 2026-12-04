@@ -21,11 +21,11 @@ from urllib.parse import parse_qs, urlparse
 
 from apscheduler.triggers.cron import CronTrigger
 
-from app.schemas.types import MessageType
+from app.schemas.types import MessageType, NotificationChannel
 from app.sdk.logging import logger
 from app.sdk.network import SitesHelper
 from app.sdk.plugin import _PluginBase
-from app.sdk.services import DownloaderHelper
+from app.sdk.services import DownloaderHelper, ServiceConfigHelper
 
 # qB 状态归一：不同版本 paused/stopped 命名并存
 _STATE_DOWNLOADING = {
@@ -79,6 +79,22 @@ _HR_COLOR = {
 
 # 通知模式
 _NOTIFY_MODES = ("always", "on_error", "none")
+
+# 通知渠道映射（参考 DownloadsCleaner）：配置存渠道类型名，发送时转 NotificationChannel
+_CHANNEL_MAP = {
+    "Wechat": NotificationChannel.Wechat,
+    "Feishu": NotificationChannel.Feishu,
+    "WechatClawBot": NotificationChannel.WechatClawBot,
+    "Telegram": NotificationChannel.Telegram,
+    "Slack": NotificationChannel.Slack,
+    "Discord": NotificationChannel.Discord,
+    "DingTalk": NotificationChannel.DingTalk,
+    "SynologyChat": NotificationChannel.SynologyChat,
+    "VoceChat": NotificationChannel.VoceChat,
+    "Web": NotificationChannel.Web,
+    "WebPush": NotificationChannel.WebPush,
+    "QQ": NotificationChannel.QQ,
+}
 _NOTIFY_LABEL = {
     "always": "全部通知",
     "on_error": "仅异常通知",
@@ -211,7 +227,7 @@ class QbTaskManager(_PluginBase):
                    "并内置 H&R 管理：按 tracker 识别 H&R 站点自动打标，跟踪做种时长与分享率，"
                    "满足后摘标、超期告警、删除告警与记录自动清理。")
     plugin_icon = "qbittorrent.png"
-    plugin_version = "2.0.3"
+    plugin_version = "2.0.4"
     plugin_author = "yxb2018"
     author_url = "https://github.com/yxb2018"
     plugin_config_prefix = "qbtaskmanager_"
@@ -234,6 +250,7 @@ class QbTaskManager(_PluginBase):
     _hr_deadline_days: float = 14.0
     _hr_cleanup_days: float = 7.0
     _hr_notify: str = "always"
+    _hr_notify_channels: List[str] = []
     _hr_site_overrides: Dict[str, Dict[str, Any]] = {}
 
     # 页面视图：tasks（任务列表）/ hr（H&R 管理）
@@ -271,6 +288,10 @@ class QbTaskManager(_PluginBase):
         self._hr_cleanup_days = _to_float(config.get("hr_cleanup_days"), 7.0)
         notify = str(config.get("hr_notify") or "always").strip()
         self._hr_notify = notify if notify in _NOTIFY_MODES else "always"
+        channels = config.get("hr_notify_channels") or []
+        if isinstance(channels, str):
+            channels = [item.strip() for item in channels.split(",") if item.strip()]
+        self._hr_notify_channels = [str(item).strip() for item in channels if str(item).strip()]
         self._hr_site_overrides = _parse_overrides(config.get("hr_site_overrides"))
 
         self._filter = "all"
@@ -714,6 +735,35 @@ class QbTaskManager(_PluginBase):
         )
         return result
 
+    def _notify(self, title: str, text: str, warn: bool = False) -> None:
+        """发送插件通知，结构对齐 DownloadsCleaner._notify。
+
+        - 标题统一由这里加【插件名】前缀，调用方正文不要再重复前缀；
+        - 渠道为多选，需要逐个发送；未选渠道时传 None 交给宿主默认路由；
+        - 发送放在线程里：通知渠道可能阻塞（网络/渠道不可用），不能拖累检查流程。
+        """
+        if self._hr_notify == "none":
+            return
+        if self._hr_notify == "on_error" and not warn:
+            return
+        channels = [c for c in (_CHANNEL_MAP.get(ch) for ch in self._hr_notify_channels) if c]
+        # channels 为空 -> [None]，表示按宿主默认渠道发送
+        targets = list(channels) if channels else [None]
+
+        def _send():
+            for target in targets:
+                try:
+                    self.post_message(
+                        channel=target,
+                        mtype=MessageType.Plugin,
+                        title=f"【{self.plugin_name}】{title}",
+                        text=text,
+                    )
+                except Exception as err:
+                    logger.debug(f"QB任务管理：通知发送失败（{target}）：{err}")
+
+        threading.Thread(target=_send, name="QbTaskManagerNotify", daemon=True).start()
+
     def _notify_hr_result(
             self,
             added: List[Dict[str, Any]],
@@ -724,9 +774,6 @@ class QbTaskManager(_PluginBase):
             deleted: List[Dict[str, Any]],
     ) -> None:
         """按汇总方式推送 H&R 变化，避免逐条刷屏。"""
-        if self._hr_notify == "none":
-            return
-
         def lines(items: List[Dict[str, Any]], limit: int = 10) -> str:
             shown = []
             for task in items[:limit]:
@@ -735,32 +782,20 @@ class QbTaskManager(_PluginBase):
                 shown.append(f"· 其余 {len(items) - limit} 个略")
             return "\n".join(shown)
 
-        def send(title: str, text: str, warn: bool = False) -> None:
-            if self._hr_notify == "on_error" and not warn:
-                return
-            try:
-                self.post_message(
-                    mtype=MessageType.Plugin,
-                    title=f"【{self.plugin_name}】{title}",
-                    text=text,
-                )
-            except Exception as err:
-                logger.warning(f"QB任务管理：H&R 通知发送失败 {err}")
-
         if added:
-            send("H&R任务加入", f"新纳入 {len(added)} 个种子\n{lines(added)}")
+            self._notify("H&R任务加入", f"新纳入 {len(added)} 个种子\n{lines(added)}")
         if removed:
-            send("H&R任务移除", f"移出 {len(removed)} 个种子（站点不在 H&R 列表且无标签）\n{lines(removed)}")
+            self._notify("H&R任务移除", f"移出 {len(removed)} 个种子（站点不在 H&R 列表且无标签）\n{lines(removed)}")
         if compliant:
-            send("H&R任务已完成", f"{len(compliant)} 个种子已满足做种要求，标签已摘除\n{lines(compliant)}")
+            self._notify("H&R任务已完成", f"{len(compliant)} 个种子已满足做种要求，标签已摘除\n{lines(compliant)}")
         if overdue:
-            send("H&R任务已过期", f"{len(overdue)} 个种子超过期限仍未满足要求\n{lines(overdue)}", warn=True)
+            self._notify("H&R任务已过期", f"{len(overdue)} 个种子超过期限仍未满足要求\n{lines(overdue)}", warn=True)
         if seeding:
-            send("H&R任务需要做种", f"{len(seeding)} 个种子已从下载器删除但未满足要求\n{lines(seeding)}", warn=True)
+            self._notify("H&R任务需要做种", f"{len(seeding)} 个种子已从下载器删除但未满足要求\n{lines(seeding)}", warn=True)
         if deleted:
             warn_tasks = [t for t in deleted if t.get("hr_status") != _HR_COMPLIANT]
             if warn_tasks:
-                send("H&R种子已删除", f"{len(deleted)} 个种子已从下载器删除，其中 {len(warn_tasks)} 个未满足要求\n"
+                self._notify("H&R种子已删除", f"{len(deleted)} 个种子已从下载器删除，其中 {len(warn_tasks)} 个未满足要求\n"
                      f"{lines(warn_tasks)}", warn=True)
 
     # ------------------------------------------------------------------ 配置页
@@ -783,6 +818,16 @@ class QbTaskManager(_PluginBase):
                     site_items.append({"title": name, "value": name})
         except Exception:
             pass
+
+        notify_items: List[dict] = []
+        try:
+            for conf in ServiceConfigHelper.get_notification_configs() or []:
+                conf_type = getattr(conf, "type", "") or ""
+                conf_name = getattr(conf, "name", "") or conf_type
+                if conf_type and {"title": conf_name, "value": conf_type} not in notify_items:
+                    notify_items.append({"title": conf_name, "value": conf_type})
+        except Exception as err:
+            logger.warning(f"QB任务管理：读取通知配置失败：{err}")
 
         return [
             {
@@ -1000,6 +1045,23 @@ class QbTaskManager(_PluginBase):
                             },
                             {
                                 "component": "VCol",
+                                "props": {"cols": 6, "md": 3},
+                                "content": [{
+                                    "component": "VSelect",
+                                    "props": {
+                                        "model": "hr_notify_channels",
+                                        "label": "通知渠道（多选，空=系统默认）",
+                                        "items": notify_items,
+                                        "multiple": True,
+                                        "chips": True,
+                                        "clearable": True,
+                                        "hint": "自动读取 MoviePilot 已启用的通知渠道",
+                                        "persistent-hint": True,
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
                                 "props": {"cols": 12, "md": 6},
                                 "content": [{
                                     "component": "VTextarea",
@@ -1042,6 +1104,7 @@ class QbTaskManager(_PluginBase):
             "hr_deadline_days": 14,
             "hr_cleanup_days": 7,
             "hr_notify": "always",
+            "hr_notify_channels": [],
             "hr_site_overrides": "",
         }
 
