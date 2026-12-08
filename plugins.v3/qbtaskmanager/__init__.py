@@ -227,7 +227,7 @@ class QbTaskManager(_PluginBase):
                    "并内置 H&R 管理：按 tracker 识别 H&R 站点自动打标，跟踪做种时长与分享率，"
                    "满足后摘标、超期告警、删除告警与记录自动清理。")
     plugin_icon = "qbittorrent.png"
-    plugin_version = "2.0.7"
+    plugin_version = "2.0.8"
     plugin_author = "yxb2018"
     author_url = "https://github.com/yxb2018"
     plugin_config_prefix = "qbtaskmanager_"
@@ -252,6 +252,13 @@ class QbTaskManager(_PluginBase):
     _hr_notify: str = "always"
     _hr_notify_channels: List[str] = []
     _hr_site_overrides: Dict[str, Dict[str, Any]] = {}
+
+    # 下载器不可用时的退避状态：连续失败后降低探测频率，
+    # 避免下载器长时间离线时宿主每轮都抛一条 ERROR 刷屏
+    _hr_fail_count: int = 0
+    _hr_probe_after: float = 0.0
+    _HR_FAIL_THRESHOLD: int = 3
+    _HR_PROBE_SECONDS: float = 1800.0
 
     # 页面视图：tasks（任务列表）/ hr（H&R 管理）
     _filter: str = "all"
@@ -485,7 +492,7 @@ class QbTaskManager(_PluginBase):
 
     def hr_scan(self) -> Dict[str, Any]:
         """兼容旧接口名（页面上「H&R扫描」按钮），等同于一次完整检查。"""
-        return self.hr_check()
+        return self.hr_check(force=True)
 
     def _new_task(self, torrent_hash: str, torrent: Any, site: str, now: float) -> Dict[str, Any]:
         """新建一条 H&R 任务记录，参数按当前站点配置快照。"""
@@ -609,16 +616,45 @@ class QbTaskManager(_PluginBase):
                 stats["deleted"] += 1
         return stats
 
-    def hr_check(self) -> Dict[str, Any]:
-        """H&R 主流程：纳入/打标 → 刷新数值 → 判定状态 → 摘标 → 清理 → 通知。"""
+    def hr_check(self, force: bool = False) -> Dict[str, Any]:
+        """H&R 主流程：纳入/打标 → 刷新数值 → 判定状态 → 摘标 → 清理 → 通知。
+
+        下载器不可用时进入退避：连续失败达到阈值后按固定间隔探测，
+        避免离线期间每次调度都去打扰下载器（宿主每次都会抛 ERROR）。
+        """
         if not self._hr_enabled:
             return {"success": False, "message": "未启用 H&R 管理"}
+        now = time.time()
+        if not force and self._hr_fail_count >= self._HR_FAIL_THRESHOLD and now < self._hr_probe_after:
+            logger.debug(
+                f"QB任务管理：下载器不可用，退避中（连续失败 {self._hr_fail_count} 次），"
+                f"{int(self._hr_probe_after - now)} 秒后再探测"
+            )
+            return {"success": False, "message": f"下载器不可用，退避中（连续失败 {self._hr_fail_count} 次）"}
         client = self._client()
         if not client:
+            self._hr_fail_count += 1
+            if self._hr_fail_count >= self._HR_FAIL_THRESHOLD:
+                self._hr_probe_after = now + self._HR_PROBE_SECONDS
+            logger.warning(
+                f"QB任务管理：下载器不可用，连续失败 {self._hr_fail_count} 次"
+                + (f"，{int(self._HR_PROBE_SECONDS)} 秒内降频探测" if self._hr_fail_count >= self._HR_FAIL_THRESHOLD else "")
+            )
             return {"success": False, "message": "下载器不可用"}
         torrents, error = client.get_torrents()
         if error:
+            self._hr_fail_count += 1
+            if self._hr_fail_count >= self._HR_FAIL_THRESHOLD:
+                self._hr_probe_after = now + self._HR_PROBE_SECONDS
+            logger.warning(
+                f"QB任务管理：读取任务失败，连续失败 {self._hr_fail_count} 次"
+                + (f"，{int(self._HR_PROBE_SECONDS)} 秒内降频探测" if self._hr_fail_count >= self._HR_FAIL_THRESHOLD else "")
+            )
             return {"success": False, "message": "读取任务失败"}
+        if self._hr_fail_count:
+            logger.info(f"QB任务管理：下载器已恢复（此前连续失败 {self._hr_fail_count} 次）")
+            self._hr_fail_count = 0
+            self._hr_probe_after = 0.0
 
         site_map = self._site_map()
         now = time.time()
@@ -736,12 +772,19 @@ class QbTaskManager(_PluginBase):
             daemon=True,
         ).start()
 
-        logger.info(
+        summary = (
             f"QB任务管理：H&R 检查完成，共 {result['total']} 条记录，"
             f"新增 {result['added']}，打标 {result['tagged']}，"
             f"已满足 {result['compliant']}，已过期 {result['overdue']}，"
             f"需要做种 {result['needs_seeding']}，已删除 {result['deleted']}"
         )
+        changed = any(
+            result.get(key)
+            for key in ("added", "removed", "tagged", "untagged", "compliant",
+                        "overdue", "needs_seeding", "deleted")
+        )
+        # 无变化时降为 debug：默认 5 分钟一轮，全天 288 条 INFO 会把日志冲垮
+        logger.info(summary) if changed else logger.debug(summary)
         return result
 
     @staticmethod
